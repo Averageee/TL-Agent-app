@@ -142,3 +142,10 @@ apps/desktop/demo/
 deploy/backups/
 deploy/stage/
 deploy/staging/
+deploy/README.md
+deploy/automation/
+deploy/bin/
+deploy/paths.conf
+/etc/
+/opt/
+/users/
