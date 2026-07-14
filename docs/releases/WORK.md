@@ -1,5 +1,14 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-14：生产源码 Git 收口与 Gitee 交接（✅ 已完成）
+
+- 当前生产后端 `/data/project/ai/app` 与前端 `/data/project/ai/web` 已分别对齐 Gitee 私有仓库 `master`，两个生产工作区均为 clean；后续可直接在生产机按任务分支修改、验证、提交和推送。
+- 后端 Gitee `master` 以当前生产源码快照重建，旧 2026-07-10 `v8` 保存在 `legacy-master-20260710`；前端从旧 `master` 正常快进。两仓库均保留 `prod-2026-07-14` 标签。
+- Git 仅保存可重建源码、发布文档和 `deploy/hermes-home/plugins/kb-search`；`.hermes`、venv、node_modules、dist、用户目录、数据库/MCP 密钥、二进制及历史部署备份均不入库。
+- 中文 `README.zh-CN.md` 仅在“快速安装”内新增 TL-Agent 生产部署小节，记录 `/data/project/ai` 目录、Python/Node 依赖、systemd、nginx、构建和鉴权验证要求，其余上游 README 内容保持不变。
+- 回滚点：`/usr/local/lib/agent-deploy/backups/source-reconcile-20260714_145006`；源码包和旧 `.git` 均有 SHA-256 校验。Gitee 新分支经全新克隆复验，后端 `py_compile`、`10 passed`，前端 `npm ci` 与 `npm run build` 通过，资源仍为 `index-BTKwjb9D.js` / `index-qGQsMJQ7.css`。
+- 本次不改变运行代码、配置或数据，不重启服务；收口后 `hermes-gateway`、nginx active，HTTPS 首页 200，未登录 `/api/auth/me` 401。
+
 ## 2026-07-13：免费 Web 搜索固定 Bing 后端（✅ 已部署）
 
 - `ddgs 9.14.4` 的默认 `auto` 会选择 Startpage、Brave、Google、Yahoo 等搜索端点；生产网络对这些端点存在 DNS 污染、超时或路由不可达，单次失败约 20–25 秒，模型连续调用时会额外等待约一分钟。
