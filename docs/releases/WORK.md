@@ -1,5 +1,12 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-14：Tavily 搜索与网页提取（✅ 已部署）
+
+- 生产 `web.search_backend` 与 `web.extract_backend` 已同时切换为 `tavily`，替代只支持搜索的免费 Bing/ddgs 后端；复用项目内置 Tavily provider，无 Python 源码、前端或 API 合约变更。
+- `/data/project/ai/app/.env` 中的 `TAVILY_API_KEY` 已取消注释并由 gateway 加载，文件保持 `0600 root:root` 且不进入 Git；行为配置仍位于 `.hermes/config.yaml`。
+- 真实 `web_search_tool` 返回成功；真实 `web_extract_tool` 可提取 `https://example.com` 正文。Tavily 对 `https://www.tsingluo.cn` 本次仍返回 `Failed to fetch url`，属于第三方抓取节点对特定站点的限制，不是 provider 配置或能力缺失。
+- staging `/usr/local/lib/agent-deploy/staging/2026-07-14/tavily-web-20260714_175646`；backup `/usr/local/lib/agent-deploy/backups/tavily-web-20260714_175646`。`hermes-gateway`、nginx active，HTTPS 首页与健康检查 200，未登录 `/api/auth/me` 401。
+
 ## 2026-07-14：生产源码 Git 收口与 Gitee 交接（✅ 已完成）
 
 - 当前生产后端 `/data/project/ai/app` 与前端 `/data/project/ai/web` 已分别对齐 Gitee 私有仓库 `master`，两个生产工作区均为 clean；后续可直接在生产机按任务分支修改、验证、提交和推送。
