@@ -1,0 +1,5 @@
+name: kb-search
+version: 0.1.0
+description: "知识库检索工具。注册 kb_search,让 Agent 检索公共库(全员只读)和个人库(按用户隔离)。个人库的 user_id 一律从服务端会话上下文读取,不接受前端/模型传入。向量库后端需自行接入(见 __init__.py 的 TODO)。"
+author: TL-Agent
+kind: standalone

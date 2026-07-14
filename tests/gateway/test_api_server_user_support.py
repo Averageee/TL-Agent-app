@@ -1,0 +1,376 @@
+"""Tests for per-user UI preferences and web feedback endpoints."""
+
+import json
+import sqlite3
+import time
+from unittest.mock import patch
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from gateway.config import PlatformConfig
+from gateway.platforms.api_server import APIServerAdapter, cors_middleware
+
+TEST_API_KEY = "test-api-key"
+
+
+def _headers(adapter: APIServerAdapter, employee_id: str) -> dict[str, str]:
+    session_id = f"test-session-{employee_id}"
+    auth_path = adapter._ensure_web_auth_db()
+    now = time.time()
+    with sqlite3.connect(auth_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO web_sessions("
+            "session_id, employee_id, created_at, expires_at, last_seen_at, user_agent, ip"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (session_id, employee_id, now, now + 3600, now, "pytest", "127.0.0.1"),
+        )
+    return {
+        "Authorization": f"Bearer {TEST_API_KEY}",
+        "Cookie": f"{adapter._WEB_SESSION_COOKIE}={session_id}",
+        "X-Hermes-Session-Key": employee_id,
+    }
+
+
+def _make_app(adapter: APIServerAdapter) -> web.Application:
+    app = web.Application(middlewares=[cors_middleware])
+    app["api_server_adapter"] = adapter
+    app.router.add_get("/api/user-preferences", adapter._handle_get_user_preferences)
+    app.router.add_put("/api/user-preferences", adapter._handle_save_user_preferences)
+    app.router.add_get("/api/users", adapter._handle_list_web_users)
+    app.router.add_get("/api/feedback", adapter._handle_list_web_feedback)
+    app.router.add_post("/api/feedback", adapter._handle_create_web_feedback)
+    app.router.add_patch("/api/feedback/{feedback_id}", adapter._handle_update_web_feedback)
+    app.router.add_get("/api/skills", adapter._handle_list_web_skills)
+    app.router.add_post("/api/skills", adapter._handle_create_web_skill)
+    app.router.add_get("/api/skills/{name}/versions", adapter._handle_list_web_skill_versions)
+    app.router.add_post("/api/skills/{name}/rollback", adapter._handle_rollback_web_skill)
+    app.router.add_put("/api/skills/{name}", adapter._handle_update_web_skill)
+    return app
+
+
+@pytest.fixture
+def adapter(tmp_path, monkeypatch):
+    adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": TEST_API_KEY}))
+    users_path = tmp_path / "web_users.json"
+    users_path.write_text(
+        json.dumps([
+            {"employee_id": "u1001", "name": "Test User", "enabled": True},
+            {"employee_id": "admin", "name": "Test Admin", "enabled": True},
+        ]),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(adapter, "_web_users_path", lambda: users_path)
+    monkeypatch.setattr(adapter, "_web_auth_db_path", lambda: tmp_path / "web_auth.sqlite3")
+    return adapter
+
+
+@pytest.mark.asyncio
+async def test_session_key_header_does_not_authenticate(adapter):
+    app = _make_app(adapter)
+    async with TestClient(TestServer(app)) as client:
+        response = await client.get(
+            "/api/user-preferences",
+            headers={
+                "Authorization": f"Bearer {TEST_API_KEY}",
+                "X-Hermes-Session-Key": "u1001",
+            },
+        )
+        assert response.status == 401
+        assert (await response.json())["error"]["code"] == "not_authenticated"
+
+
+@pytest.mark.asyncio
+async def test_user_preferences_are_saved_per_employee(adapter, tmp_path):
+    preferences_path = tmp_path / "web_user_preferences.json"
+    app = _make_app(adapter)
+    with patch.object(adapter, "_web_user_preferences_path", return_value=preferences_path):
+        async with TestClient(TestServer(app)) as client:
+            headers = _headers(adapter, "u1001")
+            response = await client.get("/api/user-preferences", headers=headers)
+            assert response.status == 200
+            assert (await response.json())["data"] == {"locale": "zh-CN"}
+
+            response = await client.put(
+                "/api/user-preferences",
+                headers=headers,
+                json={"locale": "en-US"},
+            )
+            assert response.status == 200
+
+            response = await client.get("/api/user-preferences", headers=headers)
+            assert (await response.json())["data"] == {"locale": "en-US"}
+            assert json.loads(preferences_path.read_text(encoding="utf-8")) == {
+                "u1001": {"locale": "en-US"},
+            }
+
+
+@pytest.mark.asyncio
+async def test_user_preferences_reject_unknown_locale(adapter, tmp_path):
+    app = _make_app(adapter)
+    with patch.object(
+        adapter,
+        "_web_user_preferences_path",
+        return_value=tmp_path / "web_user_preferences.json",
+    ):
+        async with TestClient(TestServer(app)) as client:
+            response = await client.put(
+                "/api/user-preferences",
+                headers=_headers(adapter, "u1001"),
+                json={"locale": "fr-FR"},
+            )
+            assert response.status == 400
+            assert (await response.json())["error"]["code"] == "invalid_locale"
+
+
+@pytest.mark.asyncio
+async def test_feedback_is_stored_without_logging_message(adapter, tmp_path, caplog):
+    feedback_path = tmp_path / "web_feedback.json"
+    app = _make_app(adapter)
+    with patch.object(adapter, "_web_feedback_path", return_value=feedback_path):
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post(
+                "/api/feedback",
+                headers=_headers(adapter, "u1001"),
+                json={
+                    "category": "suggestion",
+                    "message": "Please add a batch export action.",
+                    "contact": "u1001@example.com",
+                    "locale": "en-US",
+                },
+            )
+            assert response.status == 201
+            payload = await response.json()
+            assert payload["object"] == "feedback"
+
+    stored = json.loads(feedback_path.read_text(encoding="utf-8"))
+    assert stored[0]["user_id"] == "u1001"
+    assert stored[0]["message"] == "Please add a batch export action."
+    assert stored[0]["status"] == "new"
+    assert "Please add a batch export action." not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_feedback_rejects_empty_message(adapter, tmp_path):
+    app = _make_app(adapter)
+    with patch.object(adapter, "_web_feedback_path", return_value=tmp_path / "web_feedback.json"):
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post(
+                "/api/feedback",
+                headers=_headers(adapter, "u1001"),
+                json={"category": "issue", "message": ""},
+            )
+            assert response.status == 400
+
+
+@pytest.mark.asyncio
+async def test_only_admin_can_list_feedback(adapter, tmp_path, monkeypatch):
+    feedback_path = tmp_path / "web_feedback.json"
+    feedback_path.write_text("[]", encoding="utf-8")
+    monkeypatch.setenv("HERMES_WEB_ADMINS", "admin")
+    app = _make_app(adapter)
+    with patch.object(adapter, "_web_feedback_path", return_value=feedback_path):
+        async with TestClient(TestServer(app)) as client:
+            denied = await client.get(
+                "/api/feedback",
+                headers=_headers(adapter, "u1001"),
+            )
+            assert denied.status == 403
+
+            allowed = await client.get(
+                "/api/feedback",
+                headers=_headers(adapter, "admin"),
+            )
+            assert allowed.status == 200
+            assert (await allowed.json())["data"] == []
+
+
+@pytest.mark.asyncio
+async def test_admin_can_page_and_filter_web_users(adapter, tmp_path, monkeypatch):
+    users_path = tmp_path / "web_users.json"
+    users_path.write_text(
+        json.dumps([
+            {"employee_id": "u1001", "name": "Alice", "department": "Ops", "role": "普通用户", "enabled": True},
+            {"employee_id": "u1002", "name": "Bob", "department": "Lab", "role": "普通用户", "enabled": False},
+            {"employee_id": "u1003", "name": "Carol", "department": "Ops", "role": "管理员", "enabled": True},
+            {"employee_id": "admin", "name": "Test Admin", "department": "System", "role": "管理员", "enabled": True},
+        ]),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_WEB_ADMINS", "admin")
+    app = _make_app(adapter)
+    with patch.object(adapter, "_web_users_path", return_value=users_path):
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get(
+                "/api/users?page=2&page_size=1&status=active&department=ops",
+                headers=_headers(adapter, "admin"),
+            )
+            assert response.status == 200
+            payload = await response.json()
+            assert payload["total"] == 2
+            assert payload["page"] == 2
+            assert payload["page_size"] == 1
+            assert [item["employee_id"] for item in payload["data"]] == ["u1003"]
+
+
+@pytest.mark.asyncio
+async def test_admin_can_page_and_filter_feedback(adapter, tmp_path, monkeypatch):
+    feedback_path = tmp_path / "web_feedback.json"
+    feedback_path.write_text(
+        json.dumps([
+            {"id": "fb-1", "user_id": "u1001", "category": "issue", "message": "First issue", "contact": "", "status": "new"},
+            {"id": "fb-2", "user_id": "u1002", "category": "suggestion", "message": "Second idea", "contact": "", "status": "processing"},
+            {"id": "fb-3", "user_id": "u1003", "category": "issue", "message": "Resolved issue", "contact": "", "status": "resolved"},
+        ]),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_WEB_ADMINS", "admin")
+    app = _make_app(adapter)
+    with patch.object(adapter, "_web_feedback_path", return_value=feedback_path):
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get(
+                "/api/feedback?page=1&page_size=1&status=pending&category=issue",
+                headers=_headers(adapter, "admin"),
+            )
+            assert response.status == 200
+            payload = await response.json()
+            assert payload["total"] == 1
+            assert payload["counts"] == {"all": 2, "issue": 1, "suggestion": 1, "other": 0}
+            assert [item["id"] for item in payload["data"]] == ["fb-1"]
+
+
+@pytest.mark.asyncio
+async def test_admin_can_mark_feedback_resolved(adapter, tmp_path, monkeypatch):
+    feedback_path = tmp_path / "web_feedback.json"
+    feedback_path.write_text(
+        json.dumps([
+            {
+                "id": "fb-1",
+                "user_id": "u1001",
+                "category": "suggestion",
+                "message": "Add a process action.",
+                "contact": "",
+                "locale": "zh-CN",
+                "created_at": "2026-06-29T06:47:00+00:00",
+                "status": "new",
+            },
+        ]),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_WEB_ADMINS", "admin")
+    app = _make_app(adapter)
+    with patch.object(adapter, "_web_feedback_path", return_value=feedback_path):
+        async with TestClient(TestServer(app)) as client:
+            response = await client.patch(
+                "/api/feedback/fb-1",
+                headers=_headers(adapter, "admin"),
+                json={"status": "resolved"},
+            )
+            assert response.status == 200
+            payload = await response.json()
+            assert payload["data"]["status"] == "resolved"
+            assert payload["data"]["handled_by"] == "admin"
+            assert payload["data"]["handled_at"]
+
+    stored = json.loads(feedback_path.read_text(encoding="utf-8"))
+    assert stored[0]["status"] == "resolved"
+    assert stored[0]["updated_by"] == "admin"
+
+
+@pytest.mark.asyncio
+async def test_skill_rollback_restores_version_content(adapter, tmp_path, monkeypatch):
+    skills_dir = tmp_path / "skills"
+    monkeypatch.setenv("HERMES_WEB_ADMINS", "admin")
+
+    import tools.skills_tool as skills_tool
+
+    monkeypatch.setattr(skills_tool, "SKILLS_DIR", skills_dir)
+    app = _make_app(adapter)
+    async with TestClient(TestServer(app)) as client:
+        response = await client.post(
+            "/api/skills",
+            headers=_headers(adapter, "admin"),
+            json={
+                "name": "daily-rollback-contract",
+                "description": "生成日报 v1。",
+                "category": "效率提升",
+                "version": "1.0.0",
+                "content": "# v1\n只输出第一版日报。",
+                "database_bindings": ["plant_ops"],
+                "database_scopes": [{
+                    "profile_id": "plant_ops",
+                    "tables": [{"database": "tl_plant_ops", "schema": "", "table": "daily_report"}],
+                }],
+            },
+        )
+        assert response.status == 200
+
+        response = await client.put(
+            "/api/skills/daily-rollback-contract",
+            headers=_headers(adapter, "admin"),
+            json={
+                "description": "生成日报 v2。",
+                "category": "效率提升",
+                "version": "1.1.0",
+                "content": "# v2\n输出第二版日报。",
+                "database_bindings": ["plant_ops", "lab_quality"],
+                "database_scopes": [
+                    {
+                        "profile_id": "plant_ops",
+                        "tables": [{"database": "tl_plant_ops", "schema": "", "table": "daily_report_v2"}],
+                    },
+                    {
+                        "profile_id": "lab_quality",
+                        "tables": [{"database": "tl_lab_quality", "schema": "", "table": "lab_result"}],
+                    },
+                ],
+            },
+        )
+        assert response.status == 200
+
+        response = await client.get(
+            "/api/skills/daily-rollback-contract/versions",
+            headers=_headers(adapter, "admin"),
+        )
+        assert response.status == 200
+        versions = (await response.json())["data"]
+        by_version = {item["version"]: item for item in versions}
+        assert by_version["1.0.0"]["content"] == "# v1\n只输出第一版日报。"
+        assert by_version["1.1.0"]["content"] == "# v2\n输出第二版日报。"
+        assert by_version["1.0.0"]["database_bindings"] == ["plant_ops"]
+        assert by_version["1.0.0"]["database_scopes"] == [{
+            "profile_id": "plant_ops",
+            "tables": [{"database": "tl_plant_ops", "schema": "", "table": "daily_report"}],
+        }]
+        assert by_version["1.1.0"]["database_bindings"] == ["plant_ops", "lab_quality"]
+        assert by_version["1.1.0"]["database_scopes"] == [
+            {
+                "profile_id": "plant_ops",
+                "tables": [{"database": "tl_plant_ops", "schema": "", "table": "daily_report_v2"}],
+            },
+            {
+                "profile_id": "lab_quality",
+                "tables": [{"database": "tl_lab_quality", "schema": "", "table": "lab_result"}],
+            },
+        ]
+
+        response = await client.post(
+            "/api/skills/daily-rollback-contract/rollback",
+            headers=_headers(adapter, "admin"),
+            json={"version": "1.0.0"},
+        )
+        assert response.status == 200
+
+        response = await client.get("/api/skills", headers=_headers(adapter, "admin"))
+        assert response.status == 200
+        skills = (await response.json())["data"]
+        skill = next(item for item in skills if item["name"] == "daily-rollback-contract")
+        assert skill["version"] == "1.0.0"
+        assert skill["description"] == "生成日报 v1。"
+        assert skill["content"] == "# v1\n只输出第一版日报。"
+        assert skill["database_bindings"] == ["plant_ops"]
+        assert skill["database_scopes"] == [{
+            "profile_id": "plant_ops",
+            "tables": [{"database": "tl_plant_ops", "schema": "", "table": "daily_report"}],
+        }]
