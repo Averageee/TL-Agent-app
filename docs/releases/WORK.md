@@ -1,5 +1,38 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-15：前台输入框回车发送（✅ 已部署）
+
+- 首页任务输入框和任务页追问输入框统一改为 Enter 直接发送、`Shift+Enter` 换行。
+- 输入法处于候选词组合状态或浏览器报告 `keyCode=229` 时不发送，避免中文选词被误提交。
+- 发送按钮、空内容、附件上传和运行中并发保护保持不变；无后端 API、配置或数据变更。
+- `npm run build` 通过，生产主资源更新为 `index-CH35SiZx.js`；资源/MIME、关键接口和浏览器检查正常，staging 已清理，未重启服务且未产生非 Git backup。
+
+## 2026-07-15：概览模型名称按目录标准归一（✅ 已部署）
+
+- 修复“模型调用占比”按原始字符串大小写分别统计，导致 `deepseek-v4-pro` / `Deepseek-V4-Pro`、`kimi-k2.6` / `Kimi-K2.6` 重复展示的问题。
+- 聚合键使用 `casefold()` 合并，展示名称严格取后台模型目录的 `model` 原值；不强制改写模型 ID 大小写，避免影响模型管理与 Provider 连接。
+- 历史 Run 指标、模型配置、Provider 和凭据均不改写；新增接口合约测试覆盖大小写合并与标准名称选择。
+- 生产 `py_compile` 与相关测试 `12/12` 通过；重启后 gateway 新进程无错误，服务与关键接口正常。临时 staging 已清理，未产生非 Git backup。
+
+## 2026-07-15：回答 ECharts 图表（✅ 已部署）
+
+- 图表文字清晰度优化：中文字体栈与页面对齐，坐标轴、图例和饼图标签使用 `13px / 600`，单位 `12px / 600`，标题 `16px / 700`，并加深辅助文字颜色；不新增字体资源。生产资源更新为 `index-yo1_o_1u.js` / `answerChartRuntime-Dlwg5tIn.js`，验证正常且未重启服务。
+- 首次真实提问发现模型将合法饼图协议放进 `json` 围栏，前端因只识别 `echarts/chart` 而显示为代码块；现兼容 `echart`、`json`、`application/json` 和空围栏，通用围栏仍须完整通过图表协议校验，普通 JSON 不会误转。兼容测试与构建通过，生产主资源更新为 `index-aQl7Xskv.js`，未重启服务。
+- 前台新增受控 `echarts` JSON 协议，支持柱状图、折线图和饼图；模型只提供数据结构，前端完成校验和 option 映射，不执行模型生成的 HTML、函数或任意 ECharts 配置。
+- ECharts 运行时仅在最终回答确实包含合法图表时动态加载；实时回答、历史对话和自动化结果共用渲染链路，并在 DOM 更新或卸载时销毁实例。
+- 图表支持响应式尺寸、ARIA 描述和错误回退；回答中的 Markdown 图片同步增加自适应宽度，避免超出内容区。
+- TL-Agent prompt 增加使用时机、严格 JSON 示例与数据真实性要求：仅在趋势、差异或构成更适合图形表达时使用，禁止编造、补齐或推测数值。
+- 本地前端构建、图表结构校验及桌面/移动端浏览器样例通过；生产后端 `py_compile` 与相关测试 `11/11` 通过。
+- 生产资源更新为 `index-BElhZPxw.js` / `index-CfF8Nw7n.css`，图表运行时为 `answerChartRuntime-kj6vu_aa.js`；公网资源、MIME、浏览器控制台、服务和关键接口验证正常。
+- 临时 staging `/usr/local/lib/agent-deploy/staging/2026-07-15/answer-echarts-20260715_111023` 已清理；仅修改 Git 跟踪内容和可重建 dist，未产生非 Git backup。
+
+## 2026-07-15：部署备份策略收口与历史清理（✅ 已完成）
+
+- 恢复策略改为 Gitee 管理可重建源码，`backups` 只保存 `.env`、Hermes 运行状态、凭据、nginx/systemd/MCP 和实际变更的数据；前端 dist 不再备份，回滚时从 Gitee 重新构建。
+- staging 仅作为临时上传/构建目录，任务成功后立即清空，不再作为长期交接或恢复来源；Codex 不自动创建分支、提交或推送。
+- 新建运行基线 `/usr/local/lib/agent-deploy/backups/runtime-baseline-20260715_103443`，记录后端 `6f04219`、前端 `cd2aa7e`，压缩包约 31.5MB、958 个条目，SHA-256/gzip/必需路径/排除项验证通过。
+- staging 从约 1.1GB 清空；backups 从 811MB 收口到约 449MB，只保留 `.gitkeep`、运行基线和 419MB XMRig 安全事件证据，合计释放约 1.46GB。服务、接口和 Git 状态正常。
+
 ## 2026-07-15：回答 Markdown 与视觉标识规范（✅ 已部署）
 
 - TL-Agent 全局 prompt 新增最终答案格式规则：除一句话简单回答外，使用 Markdown 二/三级小标题、关键内容加粗、列表和必要表格，改善不同模型/专家输出结构不一致的问题。

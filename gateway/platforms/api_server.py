@@ -1061,7 +1061,21 @@ class APIServerAdapter(BasePlatformAdapter):
             "禁止编造图片 URL、使用无关装饰图片或输出无法访问的占位图片。"
             "不要把整篇回答包在代码围栏中。若用户明确指定纯文本、JSON、代码、表格或其他格式，以用户要求为准。"
         )
-        identity = language_rules + "\n\n" + format_rules + "\n\n" + (
+        chart_rules = (
+            "【回答图表规范】\n"
+            "当前网页支持把 echarts 代码围栏中的受控 JSON 渲染为图表。仅当至少有两个可比较的数据点，且图形比文字或表格"
+            "更容易看出趋势、差异或构成时使用；精确查值更适合表格时不要强行画图。图表数据必须来自当前回答中已有的可靠数据，"
+            "禁止编造、补齐或推测数值。图表前后必须保留一句文字结论，不能只输出图表。\n"
+            "柱状图或折线图格式：```echarts\n"
+            "{\"type\":\"bar 或 line\",\"title\":\"标题\",\"unit\":\"单位\","
+            "\"xAxis\":[\"分类1\",\"分类2\"],\"series\":[{\"name\":\"系列名\",\"data\":[1,2]}]}\n```。"
+            "bar 可选 horizontal、stacked 布尔值，line 可选 smooth 布尔值。饼图格式：```echarts\n"
+            "{\"type\":\"pie\",\"title\":\"标题\",\"unit\":\"单位\","
+            "\"data\":[{\"name\":\"分类1\",\"value\":1},{\"name\":\"分类2\",\"value\":2}]}\n```。"
+            "围栏内只能输出严格 JSON，不要写注释、JavaScript 函数或 ECharts 原生 option；最多 100 个分类、8 个系列，"
+            "饼图最多 24 项。用户明确要求不使用图表时，以用户要求为准。"
+        )
+        identity = language_rules + "\n\n" + format_rules + "\n\n" + chart_rules + "\n\n" + (
             "身份要求：你是 TL-Agent，由清洛数字开发的水务 Agent。"
             "当用户问“你是谁”、产品名称、开发方或用途时，必须明确回答："
             "我是 TL-Agent，是由清洛数字开发的水务 Agent。"
@@ -2077,20 +2091,41 @@ class APIServerAdapter(BasePlatformAdapter):
         if auth_err:
             return auth_err
         cutoff = time.time() - 30 * 86400
-        counts: Dict[str, int] = {}
+        canonical_names: Dict[str, str] = {}
+        for configured in self._read_web_models():
+            canonical = str(configured.get("model") or "").strip()
+            if not canonical:
+                continue
+            for alias in (configured.get("id"), configured.get("name"), canonical):
+                alias_key = str(alias or "").strip().casefold()
+                if alias_key:
+                    canonical_names[alias_key] = canonical
+
+        grouped: Dict[str, Dict[str, Any]] = {}
         for item in self._read_dashboard_run_metrics():
             if float(item.get("created_at") or 0) < cutoff:
                 continue
             model = str(item.get("model") or "").strip()
-            if not model or model.lower() in {"auto", "hermes agent", "hermes-agent"}:
+            if not model or model.casefold() in {"auto", "hermes agent", "hermes-agent"}:
                 model = self._default_runtime_model_name()
-            counts[model] = counts.get(model, 0) + 1
-        total = sum(counts.values())
+            key = model.casefold()
+            canonical = canonical_names.get(key)
+            metric = grouped.setdefault(key, {"label": canonical or model, "count": 0})
+            if canonical:
+                metric["label"] = canonical
+            metric["count"] += 1
+
+        total = sum(int(metric["count"]) for metric in grouped.values())
         palette = ["#0b4f82", "#087c72", "#326b9a", "#0b4650", "#5b6f91", "#3f8f86"]
-        ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:6]
+        ranked = sorted(grouped.values(), key=lambda item: (-int(item["count"]), str(item["label"]).casefold()))[:6]
         items = [
-            {"label": label, "count": count, "value": round(count * 100 / total, 1), "color": palette[index]}
-            for index, (label, count) in enumerate(ranked)
+            {
+                "label": str(metric["label"]),
+                "count": int(metric["count"]),
+                "value": round(int(metric["count"]) * 100 / total, 1),
+                "color": palette[index],
+            }
+            for index, metric in enumerate(ranked)
         ] if total else []
         return web.json_response({"object": "dashboard.model_usage_share", "data": {"days": 30, "total": total, "items": items}})
 

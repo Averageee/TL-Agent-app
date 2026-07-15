@@ -43,6 +43,7 @@ def _make_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_post("/api/feedback", adapter._handle_create_web_feedback)
     app.router.add_patch("/api/feedback/{feedback_id}", adapter._handle_update_web_feedback)
     app.router.add_get("/api/skills", adapter._handle_list_web_skills)
+    app.router.add_get("/api/dashboard/model-usage-share", adapter._handle_dashboard_model_usage_share)
     app.router.add_post("/api/skills", adapter._handle_create_web_skill)
     app.router.add_get("/api/skills/{name}/versions", adapter._handle_list_web_skill_versions)
     app.router.add_post("/api/skills/{name}/rollback", adapter._handle_rollback_web_skill)
@@ -76,6 +77,45 @@ def test_tl_agent_identity_prompt_includes_answer_format_rules():
     assert "emoji" in prompt
     assert "禁止编造图片 URL" in prompt
     assert "用户明确指定纯文本、JSON、代码、表格或其他格式" in prompt
+    assert "【回答图表规范】" in prompt
+    assert "```echarts" in prompt
+    assert '"type":"bar 或 line"' in prompt
+    assert '"type":"pie"' in prompt
+    assert "围栏内只能输出严格 JSON" in prompt
+    assert "禁止编造、补齐或推测数值" in prompt
+    assert "用户明确要求不使用图表时" in prompt
+
+
+@pytest.mark.asyncio
+async def test_dashboard_model_usage_merges_case_variants_with_configured_model_name(adapter):
+    now = time.time()
+    records = [
+        {"created_at": now, "model": "deepseek-v4-pro"},
+        {"created_at": now, "model": "Deepseek-V4-Pro"},
+        {"created_at": now, "model": "DEEPSEEK-V4-PRO"},
+        {"created_at": now, "model": "Kimi-K2.6"},
+        {"created_at": now, "model": "kimi-k2.6"},
+    ]
+    configured = [
+        {"id": "deepseek-v4-pro", "name": "deepseek-v4-pro", "model": "Deepseek-V4-Pro"},
+        {"id": "kimi-k2.6", "name": "Kimi-K2.6", "model": "kimi-k2.6"},
+    ]
+
+    with patch.object(adapter, "_read_dashboard_run_metrics", return_value=records), \
+            patch.object(adapter, "_read_web_models", return_value=configured):
+        async with TestClient(TestServer(_make_app(adapter))) as client:
+            response = await client.get(
+                "/api/dashboard/model-usage-share",
+                headers=_headers(adapter, "admin"),
+            )
+            assert response.status == 200
+            data = (await response.json())["data"]
+
+    assert data["total"] == 5
+    assert [(item["label"], item["count"]) for item in data["items"]] == [
+        ("Deepseek-V4-Pro", 3),
+        ("kimi-k2.6", 2),
+    ]
 
 
 @pytest.mark.asyncio
