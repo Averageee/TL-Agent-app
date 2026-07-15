@@ -631,6 +631,36 @@ def list_documents(namespace: str, kb_name: str) -> List[Dict[str, object]]:
     ]
 
 
+def get_document_file(namespace: str, kb_name: str, doc_id: int) -> Optional[Dict[str, object]]:
+    """Return a document's original file metadata after enforcing KB isolation."""
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT filename, mime, bytes FROM documents "
+            "WHERE id=? AND namespace=? AND kb_name=?",
+            (doc_id, namespace, kb_name),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+
+    files_dir = (_kb_dir() / "files" / namespace).resolve()
+    path = (files_dir / f"{doc_id}__{_safe_filename(str(row[0]))}").resolve()
+    try:
+        path.relative_to(files_dir)
+    except ValueError:
+        return None
+    if not path.is_file():
+        return None
+    return {
+        "path": path,
+        "filename": str(row[0]),
+        "mime": str(row[1] or "application/octet-stream"),
+        "bytes": int(row[2] or path.stat().st_size),
+    }
+
+
 def stats(namespace: str = "public") -> Dict[str, int]:
     """各库文档数(前端展示真实 documentCount 用)。"""
     conn = _connect()

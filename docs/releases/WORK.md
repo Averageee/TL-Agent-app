@@ -1,5 +1,13 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-15：知识库原文件双栏预览（✅ 已部署）
+
+- 后台知识库“文件明细”由弹窗改为页内双栏工作区：左侧文件列表与搜索，右侧选中文件的原始内容和下载入口。
+- PDF 原样内嵌，TXT/MD/CSV 以纯文本查看；DOCX/XLSX 明确降级为原文件下载。上传、删除、重建索引等原有操作保留。
+- 新增管理员原文件接口 `GET /api/kb/{kb}/documents/{doc_id}/file`，按 `namespace + kb_name + doc_id` 隔离并限制在 KB 原文件目录内；预览和下载均通过带鉴权请求头的 Blob 获取，不在 URL 暴露身份。
+- Vue SFC 解析与唯一一次前端构建通过；生产 `py_compile` 和新增测试 `5/5` 通过。生产资源更新为 `index-vCAomZgg.js` / `index-B3GrLV81.css`，gateway 新进程 PID `537085`，服务、资源 MIME、关键接口和浏览器加载正常。
+- staging 已清理；仅修改 Git 跟踪源码、测试和 release 文档，未产生非 Git backup，未 reload nginx。
+
 ## 2026-07-15：前台输入框回车发送（✅ 已部署）
 
 - 首页任务输入框和任务页追问输入框统一改为 Enter 直接发送、`Shift+Enter` 换行。

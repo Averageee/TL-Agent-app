@@ -5843,6 +5843,40 @@ FETCH FIRST 10001 ROWS ONLY
         docs = await loop.run_in_executor(None, lambda: list_documents("public", kb_name))
         return web.json_response({"object": "list", "kb": kb_name, "data": docs})
 
+    async def _handle_kb_document_file(self, request: "web.Request") -> "web.Response":
+        """GET /api/kb/{kb}/documents/{doc_id}/file - preview or download an original file."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        _user, admin_err = self._require_admin(request)
+        if admin_err is not None:
+            return admin_err
+        kb_name = (request.match_info.get("kb") or "").strip()
+        try:
+            doc_id = int(request.match_info.get("doc_id", ""))
+        except (TypeError, ValueError):
+            return web.json_response(_openai_error("非法 doc_id", code="invalid_body"), status=400)
+        if not kb_name:
+            return web.json_response(_openai_error("缺少知识库名", code="invalid_body"), status=400)
+
+        from gateway.kb_store import get_document_file
+        loop = asyncio.get_running_loop()
+        document = await loop.run_in_executor(
+            None, lambda: get_document_file("public", kb_name, doc_id)
+        )
+        if document is None:
+            return web.json_response(_openai_error("原文件不存在", code="not_found"), status=404)
+
+        disposition = "attachment" if request.query.get("download") == "1" else "inline"
+        headers = {
+            "Content-Type": str(document["mime"]),
+            "Content-Disposition": (
+                f"{disposition}; filename*=UTF-8''{quote(str(document['filename']), safe='')}"
+            ),
+            "X-Content-Type-Options": "nosniff",
+        }
+        return web.FileResponse(path=document["path"], headers=headers)
+
     async def _handle_kb_delete_document(self, request: "web.Request") -> "web.Response":
         """DELETE /api/kb/{kb}/documents/{doc_id} — 删一篇文档及其块(仅管理员)。"""
         auth_err = self._check_auth(request)
@@ -9526,6 +9560,7 @@ FETCH FIRST 10001 ROWS ONLY
             self._app.router.add_get("/api/kb/stats", self._handle_kb_stats)
             self._app.router.add_get("/api/kb/documents", self._handle_kb_list_documents)
             self._app.router.add_post("/api/kb/{kb}/documents", self._handle_kb_upload)
+            self._app.router.add_get("/api/kb/{kb}/documents/{doc_id}/file", self._handle_kb_document_file)
             self._app.router.add_delete("/api/kb/{kb}/documents/{doc_id}", self._handle_kb_delete_document)
             self._app.router.add_post("/api/kb/{kb}/reindex", self._handle_kb_reindex)
             self._app.router.add_delete("/api/kb/{kb}", self._handle_kb_purge)
