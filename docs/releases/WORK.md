@@ -1,5 +1,12 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-15：回答恢复严格逐字播放（✅ 已部署）
+
+- 正式回答从自适应批量消费改为每个 `requestAnimationFrame` 固定消费 1 个 Unicode 字符，取消队列积压提速和 run 完成后约 6 帧追平；SSE delta 或最终 output 均进入同一逐字队列。
+- reasoning 保持原自适应批量策略；回答操作栏仍在队列清空后出现，失败/取消的异常 flush 行为、后端 API、历史记录与重试逻辑不变。
+- 本地 `npm ci`、`npm run build`、`git diff --check` 和浏览器构建预览通过；生产资源更新为 `index-Bo9TSBGB.js` / `index-qGQsMJQ7.css`。
+- staging `/usr/local/lib/agent-deploy/staging/2026-07-15/answer-character-playback-20260715_085125/dist`；backup `/usr/local/lib/agent-deploy/backups/answer-character-playback-20260715_085125`。公网资源、MIME、控制台、服务和关键接口验证正常。
+
 ## 2026-07-14：Tavily 搜索与网页提取（✅ 已部署）
 
 - 生产 `web.search_backend` 与 `web.extract_backend` 已同时切换为 `tavily`，替代只支持搜索的免费 Bing/ddgs 后端；复用项目内置 Tavily provider，无 Python 源码、前端或 API 合约变更。
