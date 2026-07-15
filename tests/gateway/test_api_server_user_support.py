@@ -66,6 +66,18 @@ def adapter(tmp_path, monkeypatch):
     return adapter
 
 
+def test_tl_agent_identity_prompt_includes_answer_format_rules():
+    prompt = APIServerAdapter._tl_agent_identity_prompt("专家自定义指令")
+
+    assert prompt.startswith("专家自定义指令\n\n")
+    assert "【最终答案格式与视觉规范】" in prompt
+    assert "标准 Markdown" in prompt
+    assert "**加粗**" in prompt
+    assert "emoji" in prompt
+    assert "禁止编造图片 URL" in prompt
+    assert "用户明确指定纯文本、JSON、代码、表格或其他格式" in prompt
+
+
 @pytest.mark.asyncio
 async def test_session_key_header_does_not_authenticate(adapter):
     app = _make_app(adapter)

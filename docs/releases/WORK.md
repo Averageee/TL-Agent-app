@@ -1,11 +1,19 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-15：回答 Markdown 与视觉标识规范（✅ 已部署）
+
+- TL-Agent 全局 prompt 新增最终答案格式规则：除一句话简单回答外，使用 Markdown 二/三级小标题、关键内容加粗、列表和必要表格，改善不同模型/专家输出结构不一致的问题。
+- 小标题或关键提示使用少量语义化 emoji/图标标识，每区块最多一个且不堆叠；Markdown 图片只允许使用真实、公开可访问的相关 URL，禁止编造地址、装饰图或占位图。
+- 用户明确要求纯文本、JSON、代码、表格或其他格式时仍以用户要求为准；不修改前端 renderer、CSS、SSE 或 run API。
+- staging `/usr/local/lib/agent-deploy/staging/2026-07-15/answer-markdown-format-20260715_094550`；backup `/usr/local/lib/agent-deploy/backups/answer-markdown-format-20260715_094550`。`py_compile`、prompt 合约测试、用户支持测试和生产健康检查通过；源码与文档保留未提交。
+
 ## 2026-07-15：回答恢复严格逐字播放（✅ 已部署）
 
-- 正式回答从自适应批量消费改为每个 `requestAnimationFrame` 固定消费 1 个 Unicode 字符，取消队列积压提速和 run 完成后约 6 帧追平；SSE delta 或最终 output 均进入同一逐字队列。
+- 正式回答改为固定每 28ms 消费 1 个 Unicode 字符，取消队列积压提速和 run 完成后约 6 帧追平；SSE delta 或最终 output 均进入同一逐字队列。
+- 自动化“立即运行”的实时回答同步接入单字队列，移除 delta 直接拼接和完成态整段覆盖，避免遗漏路径继续批量输出。
 - reasoning 保持原自适应批量策略；回答操作栏仍在队列清空后出现，失败/取消的异常 flush 行为、后端 API、历史记录与重试逻辑不变。
-- 本地 `npm ci`、`npm run build`、`git diff --check` 和浏览器构建预览通过；生产资源更新为 `index-Bo9TSBGB.js` / `index-qGQsMJQ7.css`。
-- staging `/usr/local/lib/agent-deploy/staging/2026-07-15/answer-character-playback-20260715_085125/dist`；backup `/usr/local/lib/agent-deploy/backups/answer-character-playback-20260715_085125`。公网资源、MIME、控制台、服务和关键接口验证正常。
+- 本地 `npm ci`、`npm run build`、`git diff --check` 和浏览器构建预览通过；生产资源更新为 `index-DS7JA_T7.js` / `index-qGQsMJQ7.css`。
+- staging `/usr/local/lib/agent-deploy/staging/2026-07-15/answer-fixed-interval-20260715_090759/dist`；backup `/usr/local/lib/agent-deploy/backups/answer-fixed-interval-20260715_090759`。公网资源、MIME、控制台、服务和关键接口验证正常；源码与文档保留未提交，由维护者按需提交。
 
 ## 2026-07-14：Tavily 搜索与网页提取（✅ 已部署）
 
