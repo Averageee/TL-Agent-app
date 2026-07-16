@@ -2616,6 +2616,23 @@ class APIServerAdapter(BasePlatformAdapter):
         data = [self._public_web_model(m) for m in models] if is_admin else models
         return web.json_response({"object": "list", "data": data})
 
+    async def _handle_get_web_model(self, request: "web.Request") -> "web.Response":
+        """Return one model with admin-safe connection details."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        _user, admin_err = self._require_admin(request)
+        if admin_err is not None:
+            return admin_err
+        model_id = str(request.match_info.get("model_id") or "").strip()
+        model = next((item for item in self._read_web_models() if item.get("id") == model_id), None)
+        if model is None:
+            return web.json_response(
+                _openai_error("model not found", code="model_not_found"),
+                status=404,
+            )
+        return web.json_response({"object": "model", "data": self._public_web_model(model)})
+
     async def _handle_create_web_model(self, request: "web.Request") -> "web.Response":
         """POST /api/models — 管理员新增模型配置。"""
         auth_err = self._check_auth(request)
@@ -9524,6 +9541,7 @@ FETCH FIRST 10001 ROWS ONLY
             self._app.router.add_get("/api/dashboard/kb-hit-rates", self._handle_dashboard_kb_hit_rates)
             self._app.router.add_get("/api/dashboard/summary", self._handle_dashboard_summary)
             self._app.router.add_get("/api/models", self._handle_list_web_models)
+            self._app.router.add_get("/api/models/{model_id}", self._handle_get_web_model)
             self._app.router.add_post("/api/models", self._handle_create_web_model)
             self._app.router.add_put("/api/models/{model_id}", self._handle_update_web_model)
             self._app.router.add_delete("/api/models/{model_id}", self._handle_delete_web_model)
