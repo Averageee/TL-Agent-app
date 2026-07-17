@@ -1,5 +1,21 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-16：后台会话管理 v1（✅ 已部署）
+
+- 后台新增独立“会话管理”导航和 `/admin/conversations` 路由；用户列表复用用户管理的筛选、字段与服务端分页，每行只提供“查看会话”。
+- 点击用户后按需加载双栏只读工作区：左侧为保存的会话摘要，右侧按轮展示用户输入与 LLM 最终输出；历史查看不使用 SSE、不重新调用模型。
+- 新增管理员专用会话摘要/详情接口，响应严格排除 history、推理过程、工具参数、附件、内部状态和凭据；非管理员返回 403，读取错误日志不记录正文。
+- 本地前端唯一一次 `npm run build` 与 `git diff --check` 已通过；生产 `py_compile` 和用户支持专项测试 `14/14` 通过。生产资源为 `index-C0CJm0KY.js` / `index-48YCatmA.css`，已重启 gateway，未 reload nginx，未产生非 Git backup。
+- 最终 gateway/nginx active，首页和 `/health` 200，未登录 `/api/auth/me` 401，新资源 200 且 MIME 正确；浏览器访问 `/admin/conversations` 正常挂载，无登录态显示登录页，控制台无 warning/error。gateway 新进程 PID `940838`、`Result=success`、`NRestarts=0`。
+
+## 2026-07-16：明细、删除、上传图标替换（✅ 已部署）
+
+- 前台与管理后台使用用户提供的透明 PNG 替换文件明细、现有图标式删除和上传入口；其它图标、接口与业务逻辑保持不变。
+- 按三张源图不同透明边距分别校准视觉尺寸：明细 16px、删除 20px、上传 22px，删除确认 26px，上传拖拽区 38px。
+- 根据生产截图将删除图标统一左移 1px 做光学居中，尺寸和按钮布局保持不变。
+- `npm run build` 与 `git diff --check` 通过，最终生产资源更新为 `index-BLPD6R_W.js` / `index-BqH4Zk13.css`，生产后台挂载和浏览器控制台正常。
+- staging 使用 `/usr/local/lib/agent-deploy/staging/2026-07-16/icon-detail-delete-upload-20260716_171957`，部署完成后已清理；仅修改 Git 内容和可重建 dist，未产生非 Git backup，未重启 gateway，未 reload nginx。
+
 ## 2026-07-16：工作面板推理步骤概括（✅ 已部署）
 
 - 右侧“推理步骤”不再直接展示模型 `reasoning.available` 流式片段、过程消息或回答正文，改为根据现有任务状态和工具调用归纳任务级里程碑。
@@ -894,6 +910,7 @@ WorkBuddy 式「专家」= **配置模板**（非常驻 Agent，运行时按配�
 | `POST /api/kb/{kb}/reindex`、`DELETE /api/kb/{kb}`、`GET /api/kb/stats` | 重建向量 / 清库（管理员）/ 各库真实文档数 |
 | `GET/POST/PATCH /api/jobs/*` | 定时任务（按工号隔离；重复调度最短 30 分钟） |
 | `GET/POST /api/web-conversations` | 服务端对话历史（按工号隔离） |
+| `GET /api/admin/users/{employee_id}/conversations`、`GET …/{session_id}` | 管理员按需读取用户会话摘要和脱敏问答详情；只读，不返回内部 history、推理、工具参数或附件 |
 # 2026-07-02 自动化稳定性、对话导出与专家排序
 
 - 自动化任务默认串行调度，解决多个长任务同分钟启动导致模型连接集中 `Broken pipe`；真实立即执行基线 10/10 成功。

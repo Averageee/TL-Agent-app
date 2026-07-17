@@ -1700,6 +1700,134 @@ class APIServerAdapter(BasePlatformAdapter):
             data = []
         return web.json_response({"object": "list", "data": data})
 
+    def _read_admin_web_conversation_tasks(self, employee_id: str) -> List[Dict[str, Any]]:
+        path = self._web_conv_path(employee_id)
+        if not path.exists():
+            return []
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, list):
+            raise ValueError("conversation store must contain a list")
+        return [item for item in loaded if isinstance(item, dict)]
+
+    def _admin_conversation_employee(self, request: "web.Request"):
+        employee_id = str(request.match_info.get("employee_id") or "").strip()
+        if self._web_conv_user(employee_id) is None:
+            return None, web.json_response(
+                _openai_error("工号格式不正确", code="invalid_user"), status=400
+            )
+        user = self._find_web_user(employee_id)
+        if user is None:
+            return None, web.json_response(
+                _openai_error("用户不存在", code="user_not_found"), status=404
+            )
+        return user, None
+
+    @staticmethod
+    def _admin_conversation_summary(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        conversation = task.get("conversation")
+        if not isinstance(conversation, dict):
+            return None
+        session_id = str(conversation.get("sessionId") or "").strip()
+        if not re.match(r"^[A-Za-z0-9_-]{1,128}$", session_id):
+            return None
+        turns = conversation.get("turns")
+        valid_turns = [turn for turn in turns if isinstance(turn, dict)] if isinstance(turns, list) else []
+        expert = conversation.get("expert") if isinstance(conversation.get("expert"), dict) else {}
+        return {
+            "session_id": session_id,
+            "title": str(task.get("title") or "未命名会话").strip()[:200] or "未命名会话",
+            "summary": str(task.get("summary") or "").strip()[:500],
+            "status": str(task.get("status") or "").strip()[:32],
+            "time": str(task.get("time") or "").strip()[:64],
+            "turn_count": len(valid_turns),
+            "model": str(conversation.get("modelLabel") or conversation.get("model") or "").strip()[:128],
+            "expert": str(expert.get("name") or expert.get("role") or "").strip()[:128],
+        }
+
+    async def _handle_admin_user_conversations(self, request: "web.Request") -> "web.Response":
+        """List sanitized conversation summaries for one user. Admin only."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        _admin, admin_err = self._require_admin(request)
+        if admin_err is not None:
+            return admin_err
+        user, user_err = self._admin_conversation_employee(request)
+        if user_err is not None:
+            return user_err
+        employee_id = str(user["employee_id"])
+        try:
+            tasks = self._read_admin_web_conversation_tasks(employee_id)
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            logger.warning("[api_server] failed to read admin conversation list for %s", employee_id)
+            return web.json_response(
+                _openai_error("会话存储暂不可用", code="conversation_store_unavailable"), status=500
+            )
+        summaries = []
+        for task in tasks:
+            summary = self._admin_conversation_summary(task)
+            if summary is not None:
+                summaries.append(summary)
+        return web.json_response({
+            "object": "admin.conversation.list",
+            "employee_id": employee_id,
+            "data": summaries,
+        })
+
+    async def _handle_admin_user_conversation(self, request: "web.Request") -> "web.Response":
+        """Return user/assistant text for one stored conversation. Admin only."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        _admin, admin_err = self._require_admin(request)
+        if admin_err is not None:
+            return admin_err
+        user, user_err = self._admin_conversation_employee(request)
+        if user_err is not None:
+            return user_err
+        employee_id = str(user["employee_id"])
+        session_id = str(request.match_info.get("session_id") or "").strip()
+        if not re.match(r"^[A-Za-z0-9_-]{1,128}$", session_id):
+            return web.json_response(
+                _openai_error("会话编号格式不正确", code="invalid_conversation"), status=400
+            )
+        try:
+            tasks = self._read_admin_web_conversation_tasks(employee_id)
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            logger.warning("[api_server] failed to read admin conversation detail for %s", employee_id)
+            return web.json_response(
+                _openai_error("会话存储暂不可用", code="conversation_store_unavailable"), status=500
+            )
+        task = next(
+            (
+                item for item in tasks
+                if isinstance(item.get("conversation"), dict)
+                and str(item["conversation"].get("sessionId") or "") == session_id
+            ),
+            None,
+        )
+        if task is None:
+            return web.json_response(
+                _openai_error("会话不存在", code="conversation_not_found"), status=404
+            )
+        summary = self._admin_conversation_summary(task)
+        conversation = task.get("conversation") or {}
+        turns = []
+        for index, turn in enumerate(conversation.get("turns") or [], start=1):
+            if not isinstance(turn, dict):
+                continue
+            turns.append({
+                "index": index,
+                "user": str(turn.get("user") or ""),
+                "answer": str(turn.get("answer") or ""),
+                "status": str(turn.get("status") or "").strip()[:32],
+            })
+        return web.json_response({
+            "object": "admin.conversation",
+            "employee_id": employee_id,
+            "data": {**(summary or {"session_id": session_id}), "turns": turns},
+        })
+
     async def _handle_save_web_conversations(self, request: "web.Request") -> "web.Response":
         """POST /api/web-conversations — 保存当前工号的对话列表(body: {data:[...]} 或 [...])。"""
         auth_err = self._check_auth(request)
@@ -9530,6 +9658,14 @@ FETCH FIRST 10001 ROWS ONLY
             self._app.router.add_post("/api/auth/logout", self._handle_web_logout)
             self._app.router.add_get("/api/auth/me", self._handle_web_me)
             self._app.router.add_get("/api/users", self._handle_list_web_users)
+            self._app.router.add_get(
+                "/api/admin/users/{employee_id}/conversations",
+                self._handle_admin_user_conversations,
+            )
+            self._app.router.add_get(
+                "/api/admin/users/{employee_id}/conversations/{session_id}",
+                self._handle_admin_user_conversation,
+            )
             self._app.router.add_post("/api/users", self._handle_create_web_user)
             self._app.router.add_put("/api/users/{employee_id}", self._handle_update_web_user)
             self._app.router.add_post("/api/users/{employee_id}/password", self._handle_reset_web_user_password)

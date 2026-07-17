@@ -39,6 +39,14 @@ def _make_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_get("/api/user-preferences", adapter._handle_get_user_preferences)
     app.router.add_put("/api/user-preferences", adapter._handle_save_user_preferences)
     app.router.add_get("/api/users", adapter._handle_list_web_users)
+    app.router.add_get(
+        "/api/admin/users/{employee_id}/conversations",
+        adapter._handle_admin_user_conversations,
+    )
+    app.router.add_get(
+        "/api/admin/users/{employee_id}/conversations/{session_id}",
+        adapter._handle_admin_user_conversation,
+    )
     app.router.add_get("/api/feedback", adapter._handle_list_web_feedback)
     app.router.add_post("/api/feedback", adapter._handle_create_web_feedback)
     app.router.add_patch("/api/feedback/{feedback_id}", adapter._handle_update_web_feedback)
@@ -264,6 +272,96 @@ async def test_admin_can_page_and_filter_web_users(adapter, tmp_path, monkeypatc
             assert payload["page"] == 2
             assert payload["page_size"] == 1
             assert [item["employee_id"] for item in payload["data"]] == ["u1003"]
+
+
+@pytest.mark.asyncio
+async def test_admin_can_review_sanitized_user_conversations(adapter, tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_WEB_ADMINS", "admin")
+    conversations_dir = tmp_path / "web_conversations"
+    conversations_dir.mkdir()
+    (conversations_dir / "u1001.json").write_text(
+        json.dumps([
+            {
+                "title": "Daily report",
+                "summary": "Operations review",
+                "status": "done",
+                "time": "07/16 10:20",
+                "conversation": {
+                    "sessionId": "web-session-1",
+                    "modelLabel": "DeepSeek",
+                    "expert": {"name": "Operations Expert", "role": "Operator"},
+                    "history": [{"role": "user", "content": "private duplicate"}],
+                    "attachments": [{"name": "private.pdf"}],
+                    "turns": [
+                        {
+                            "user": "Summarize today's operation.",
+                            "answer": "All indicators are stable.",
+                            "status": "done",
+                            "reasoningText": "internal reasoning",
+                            "process": [{"kind": "cmd", "text": "secret command"}],
+                            "backendStatus": {"tool_calls": [{"arguments": "secret"}]},
+                        }
+                    ],
+                },
+            }
+        ]),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        adapter,
+        "_web_conv_path",
+        lambda employee_id: conversations_dir / f"{employee_id}.json",
+    )
+    app = _make_app(adapter)
+    async with TestClient(TestServer(app)) as client:
+        list_response = await client.get(
+            "/api/admin/users/u1001/conversations",
+            headers=_headers(adapter, "admin"),
+        )
+        assert list_response.status == 200
+        listed = (await list_response.json())["data"]
+        assert listed == [{
+            "session_id": "web-session-1",
+            "title": "Daily report",
+            "summary": "Operations review",
+            "status": "done",
+            "time": "07/16 10:20",
+            "turn_count": 1,
+            "model": "DeepSeek",
+            "expert": "Operations Expert",
+        }]
+        assert "turns" not in listed[0]
+
+        detail_response = await client.get(
+            "/api/admin/users/u1001/conversations/web-session-1",
+            headers=_headers(adapter, "admin"),
+        )
+        assert detail_response.status == 200
+        detail = (await detail_response.json())["data"]
+        assert detail["turns"] == [{
+            "index": 1,
+            "user": "Summarize today's operation.",
+            "answer": "All indicators are stable.",
+            "status": "done",
+        }]
+        serialized = json.dumps(detail)
+        assert "internal reasoning" not in serialized
+        assert "secret command" not in serialized
+        assert "private.pdf" not in serialized
+
+
+@pytest.mark.asyncio
+async def test_non_admin_cannot_review_user_conversations(adapter, tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_WEB_ADMINS", "admin")
+    monkeypatch.setattr(adapter, "_web_conv_path", lambda employee_id: tmp_path / f"{employee_id}.json")
+    app = _make_app(adapter)
+    async with TestClient(TestServer(app)) as client:
+        response = await client.get(
+            "/api/admin/users/u1001/conversations",
+            headers=_headers(adapter, "u1001"),
+        )
+        assert response.status == 403
+        assert (await response.json())["error"]["code"] == "not_admin"
 
 
 @pytest.mark.asyncio
