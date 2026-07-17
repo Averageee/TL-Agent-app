@@ -31,11 +31,16 @@ from gateway.platforms.api_server import (
 
 def _make_adapter(api_key: str = "") -> APIServerAdapter:
     """Create an adapter with optional API key."""
-    extra = {}
-    if api_key:
-        extra["key"] = api_key
+    # Always pass the key explicitly so production API_SERVER_KEY does not
+    # leak into tests that intentionally exercise the no-auth branch.
+    extra = {"key": api_key}
     config = PlatformConfig(enabled=True, extra=extra)
     adapter = APIServerAdapter(config)
+    # Session authentication is covered by the user-support suite. These
+    # tests isolate the /v1/runs lifecycle behind an authenticated user.
+    adapter._require_web_session = MagicMock(
+        return_value=("test-user", {"employee_id": "test-user"}, None)
+    )
     return adapter
 
 
@@ -196,13 +201,33 @@ class TestStartRun:
 
 
 class TestRunStatus:
+    def test_final_llm_output_supports_text_parts_without_reasoning(self, adapter):
+        output, recorded = adapter._final_llm_output({
+            "messages": [{
+                "role": "assistant",
+                "content": [
+                    {"type": "reasoning", "text": "private reasoning"},
+                    {"type": "output_text", "text": "model text"},
+                ],
+            }],
+        })
+
+        assert output == "model text"
+        assert recorded is True
+
     @pytest.mark.asyncio
     async def test_status_completed_run_includes_output_and_usage(self, adapter):
         app = _create_runs_app(adapter)
         async with TestClient(TestServer(app)) as cli:
             with patch.object(adapter, "_create_agent") as mock_create:
                 mock_agent = MagicMock()
-                mock_agent.run_conversation.return_value = {"final_response": "done"}
+                mock_agent.run_conversation.return_value = {
+                    "final_response": "done\n\nTL-Agent footer",
+                    "messages": [
+                        {"role": "user", "content": "hello"},
+                        {"role": "assistant", "content": "model text"},
+                    ],
+                }
                 mock_agent.session_prompt_tokens = 4
                 mock_agent.session_completion_tokens = 2
                 mock_agent.session_total_tokens = 6
@@ -221,7 +246,9 @@ class TestRunStatus:
                     await asyncio.sleep(0.05)
 
                 assert status["status"] == "completed"
-                assert status["output"] == "done"
+                assert status["output"] == "done\n\nTL-Agent footer"
+                assert status["llm_output"] == "model text"
+                assert status["llm_output_recorded"] is True
                 assert status["usage"]["total_tokens"] == 6
                 assert status["last_event"] == "run.completed"
 
@@ -283,7 +310,14 @@ class TestRunEvents:
         async with TestClient(TestServer(app)) as cli:
             with patch.object(adapter, "_create_agent") as mock_create:
                 mock_agent = MagicMock()
-                mock_agent.run_conversation.return_value = {"final_response": "Hello!"}
+                mock_agent.run_conversation.return_value = {
+                    "final_response": "Hello!",
+                    "messages": [
+                        {"role": "assistant", "content": "I will inspect it", "tool_calls": [{"id": "call_1"}]},
+                        {"role": "tool", "content": "result", "tool_call_id": "call_1"},
+                        {"role": "assistant", "content": "Raw final answer"},
+                    ],
+                }
                 mock_agent.session_prompt_tokens = 10
                 mock_agent.session_completion_tokens = 5
                 mock_agent.session_total_tokens = 15
@@ -303,6 +337,8 @@ class TestRunEvents:
                 # Should contain run.completed
                 assert "run.completed" in body
                 assert "Hello!" in body
+                assert '"llm_output": "Raw final answer"' in body
+                assert '"llm_output_recorded": true' in body
 
 
 

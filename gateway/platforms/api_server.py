@@ -47,7 +47,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 try:
@@ -1744,6 +1744,67 @@ class APIServerAdapter(BasePlatformAdapter):
             "expert": str(expert.get("name") or expert.get("role") or "").strip()[:128],
         }
 
+    @staticmethod
+    def _llm_text_content(content: Any) -> Optional[str]:
+        """Normalize model-authored text without including reasoning parts."""
+        if isinstance(content, str):
+            return content
+        if not isinstance(content, list):
+            return None
+        texts = []
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") not in {"text", "output_text"}:
+                continue
+            text = part.get("text")
+            if isinstance(text, str):
+                texts.append(text)
+        return "".join(texts) if texts else None
+
+    def _session_llm_outputs_for_turns(
+        self,
+        session_id: str,
+        turns: List[Dict[str, Any]],
+    ) -> List[Optional[str]]:
+        """Match stored web turns to authoritative assistant transcript messages."""
+        messages = self._conversation_history_for_session(session_id)
+        outputs: List[Optional[str]] = [None] * len(turns)
+        if not messages or not turns:
+            return outputs
+
+        user_indexes: List[Optional[int]] = []
+        cursor = 0
+        for turn in turns:
+            expected = str(turn.get("user") or "")
+            matched = None
+            for index in range(cursor, len(messages)):
+                message = messages[index]
+                if not isinstance(message, dict) or message.get("role") != "user":
+                    continue
+                if self._llm_text_content(message.get("content")) == expected:
+                    matched = index
+                    cursor = index + 1
+                    break
+            user_indexes.append(matched)
+
+        for turn_index, user_index in enumerate(user_indexes):
+            if user_index is None:
+                continue
+            boundary = len(messages)
+            for next_index in user_indexes[turn_index + 1:]:
+                if next_index is not None:
+                    boundary = next_index
+                    break
+            for message in reversed(messages[user_index + 1:boundary]):
+                if not isinstance(message, dict) or message.get("role") != "assistant":
+                    continue
+                if message.get("tool_calls"):
+                    continue
+                text = self._llm_text_content(message.get("content"))
+                if text is not None:
+                    outputs[turn_index] = text
+                    break
+        return outputs
+
     async def _handle_admin_user_conversations(self, request: "web.Request") -> "web.Response":
         """List sanitized conversation summaries for one user. Admin only."""
         auth_err = self._check_auth(request)
@@ -1768,11 +1829,14 @@ class APIServerAdapter(BasePlatformAdapter):
             summary = self._admin_conversation_summary(task)
             if summary is not None:
                 summaries.append(summary)
-        return web.json_response({
-            "object": "admin.conversation.list",
-            "employee_id": employee_id,
-            "data": summaries,
-        })
+        return web.json_response(
+            {
+                "object": "admin.conversation.list",
+                "employee_id": employee_id,
+                "data": summaries,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def _handle_admin_user_conversation(self, request: "web.Request") -> "web.Response":
         """Return user/assistant text for one stored conversation. Admin only."""
@@ -1812,21 +1876,34 @@ class APIServerAdapter(BasePlatformAdapter):
             )
         summary = self._admin_conversation_summary(task)
         conversation = task.get("conversation") or {}
+        stored_turns = [
+            turn for turn in (conversation.get("turns") or [])
+            if isinstance(turn, dict)
+        ]
+        recovered_outputs = self._session_llm_outputs_for_turns(session_id, stored_turns)
         turns = []
-        for index, turn in enumerate(conversation.get("turns") or [], start=1):
-            if not isinstance(turn, dict):
-                continue
+        for index, turn in enumerate(stored_turns, start=1):
+            output_recorded = turn.get("llmOutputRecorded") is True
+            llm_output = str(turn.get("llmOutput") or "")
+            recovered_output = recovered_outputs[index - 1]
+            if not output_recorded and recovered_output is not None:
+                llm_output = recovered_output
+                output_recorded = True
             turns.append({
                 "index": index,
                 "user": str(turn.get("user") or ""),
-                "answer": str(turn.get("answer") or ""),
+                "llm_output": llm_output,
+                "llm_output_recorded": output_recorded,
                 "status": str(turn.get("status") or "").strip()[:32],
             })
-        return web.json_response({
-            "object": "admin.conversation",
-            "employee_id": employee_id,
-            "data": {**(summary or {"session_id": session_id}), "turns": turns},
-        })
+        return web.json_response(
+            {
+                "object": "admin.conversation",
+                "employee_id": employee_id,
+                "data": {**(summary or {"session_id": session_id}), "turns": turns},
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def _handle_save_web_conversations(self, request: "web.Request") -> "web.Response":
         """POST /api/web-conversations — 保存当前工号的对话列表(body: {data:[...]} 或 [...])。"""
@@ -2739,7 +2816,7 @@ class APIServerAdapter(BasePlatformAdapter):
         if auth_err:
             return auth_err
         models = self._read_web_models()
-        user_id, _user, session_err = self._require_web_session(request)
+        user_id, _user, session_err = self._require_web_session(request, session_kind="admin")
         is_admin = session_err is None and user_id in self._web_admins()
         data = [self._public_web_model(m) for m in models] if is_admin else models
         return web.json_response({"object": "list", "data": data})
@@ -3668,7 +3745,9 @@ FETCH FIRST 10001 ROWS ONLY
     # 部署 + /api/plugins/reload。
     # ------------------------------------------------------------------
 
-    _WEB_SESSION_COOKIE = "hermes_session"
+    _WEB_USER_SESSION_COOKIE = "hermes_user_session"
+    _WEB_ADMIN_SESSION_COOKIE = "hermes_admin_session"
+    _WEB_LEGACY_SESSION_COOKIE = "hermes_session"
     _WEB_SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
     _WEB_PASSWORD_ITERATIONS = 260_000
     _WEB_LOGIN_FAILURE_LIMIT = 5
@@ -3676,7 +3755,7 @@ FETCH FIRST 10001 ROWS ONLY
 
     def _require_admin(self, request: "web.Request"):
         """Return (admin employee_id, None) or (None, err) using the web session cookie."""
-        user_id, _user, session_err = self._require_web_session(request)
+        user_id, _user, session_err = self._require_web_session(request, session_kind="admin")
         if session_err is not None:
             return None, session_err
         admins = self._web_admins()
@@ -3685,6 +3764,9 @@ FETCH FIRST 10001 ROWS ONLY
                 _openai_error("未配置管理员白名单(HERMES_WEB_ADMINS)", code="no_admins_configured"), status=403)
         if user_id not in admins:
             return None, web.json_response(_openai_error("仅管理员可操作", code="not_admin"), status=403)
+        identity_err = self._expected_web_user_error(request, user_id)
+        if identity_err is not None:
+            return None, identity_err
         return user_id, None
 
     # ------------------------------------------------------------------
@@ -3710,6 +3792,7 @@ FETCH FIRST 10001 ROWS ONLY
                     "CREATE TABLE IF NOT EXISTS web_sessions ("
                     "session_id TEXT PRIMARY KEY,"
                     "employee_id TEXT NOT NULL,"
+                    "session_kind TEXT NOT NULL DEFAULT 'legacy',"
                     "created_at REAL NOT NULL,"
                     "expires_at REAL NOT NULL,"
                     "last_seen_at REAL NOT NULL,"
@@ -3717,6 +3800,14 @@ FETCH FIRST 10001 ROWS ONLY
                     "ip TEXT"
                     ")"
                 )
+                columns = {
+                    str(row[1]) for row in conn.execute("PRAGMA table_info(web_sessions)").fetchall()
+                }
+                if "session_kind" not in columns:
+                    conn.execute(
+                        "ALTER TABLE web_sessions "
+                        "ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'legacy'"
+                    )
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_web_sessions_employee ON web_sessions(employee_id)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_web_sessions_expires ON web_sessions(expires_at)")
                 conn.execute(
@@ -3852,7 +3943,14 @@ FETCH FIRST 10001 ROWS ONLY
             finally:
                 conn.close()
 
-    def _create_web_session(self, request: "web.Request", employee_id: str) -> str:
+    def _create_web_session(
+        self,
+        request: "web.Request",
+        employee_id: str,
+        session_kind: str,
+    ) -> str:
+        if session_kind not in {"user", "admin"}:
+            raise ValueError("invalid web session kind")
         path = self._ensure_web_auth_db()
         now = time.time()
         session_id = secrets.token_urlsafe(32)
@@ -3864,18 +3962,41 @@ FETCH FIRST 10001 ROWS ONLY
             try:
                 conn.execute("DELETE FROM web_sessions WHERE expires_at <= ?", (now,))
                 conn.execute(
-                    "INSERT INTO web_sessions(session_id, employee_id, created_at, expires_at, last_seen_at, user_agent, ip) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (session_id, employee_id, now, now + self._WEB_SESSION_TTL_SECONDS, now, user_agent, ip),
+                    "INSERT INTO web_sessions("
+                    "session_id, employee_id, session_kind, created_at, expires_at, last_seen_at, user_agent, ip"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        session_id,
+                        employee_id,
+                        session_kind,
+                        now,
+                        now + self._WEB_SESSION_TTL_SECONDS,
+                        now,
+                        user_agent,
+                        ip,
+                    ),
                 )
                 conn.commit()
             finally:
                 conn.close()
         return session_id
 
-    def _set_web_session_cookie(self, response: "web.Response", session_id: str) -> None:
+    @classmethod
+    def _web_session_cookie_name(cls, session_kind: str) -> str:
+        if session_kind == "user":
+            return cls._WEB_USER_SESSION_COOKIE
+        if session_kind == "admin":
+            return cls._WEB_ADMIN_SESSION_COOKIE
+        raise ValueError("invalid web session kind")
+
+    def _set_web_session_cookie(
+        self,
+        response: "web.Response",
+        session_id: str,
+        session_kind: str,
+    ) -> None:
         response.set_cookie(
-            self._WEB_SESSION_COOKIE,
+            self._web_session_cookie_name(session_kind),
             session_id,
             max_age=self._WEB_SESSION_TTL_SECONDS,
             path="/",
@@ -3884,8 +4005,16 @@ FETCH FIRST 10001 ROWS ONLY
             samesite="Lax",
         )
 
-    def _clear_web_session_cookie(self, response: "web.Response") -> None:
-        response.del_cookie(self._WEB_SESSION_COOKIE, path="/")
+    def _clear_web_session_cookie(
+        self,
+        response: "web.Response",
+        session_kind: str,
+        *,
+        clear_legacy: bool = False,
+    ) -> None:
+        response.del_cookie(self._web_session_cookie_name(session_kind), path="/")
+        if clear_legacy:
+            response.del_cookie(self._WEB_LEGACY_SESSION_COOKIE, path="/")
 
     @staticmethod
     def _normalize_web_user_record(raw: Any) -> Optional[Dict[str, Any]]:
@@ -3995,8 +4124,18 @@ FETCH FIRST 10001 ROWS ONLY
         public["is_admin"] = bool(is_admin)
         return public
 
-    def _require_web_session(self, request: "web.Request"):
-        session_id = str(request.cookies.get(self._WEB_SESSION_COOKIE) or "").strip()
+    def _require_web_session(
+        self,
+        request: "web.Request",
+        *,
+        session_kind: str = "user",
+    ):
+        cookie_name = self._web_session_cookie_name(session_kind)
+        session_id = str(request.cookies.get(cookie_name) or "").strip()
+        using_legacy_cookie = False
+        if not session_id and session_kind == "user":
+            session_id = str(request.cookies.get(self._WEB_LEGACY_SESSION_COOKIE) or "").strip()
+            using_legacy_cookie = bool(session_id)
         if not session_id:
             return None, None, web.json_response(_openai_error("请先登录", code="not_authenticated"), status=401)
         path = self._ensure_web_auth_db()
@@ -4005,17 +4144,25 @@ FETCH FIRST 10001 ROWS ONLY
             conn = sqlite3.connect(path)
             try:
                 row = conn.execute(
-                    "SELECT employee_id, expires_at FROM web_sessions WHERE session_id = ?",
+                    "SELECT employee_id, expires_at, session_kind "
+                    "FROM web_sessions WHERE session_id = ?",
                     (session_id,),
                 ).fetchone()
                 if not row:
                     return None, None, web.json_response(_openai_error("登录态已失效，请重新登录", code="session_invalid"), status=401)
                 employee_id = str(row[0] or "")
                 expires_at = float(row[1] or 0)
+                stored_kind = str(row[2] or "legacy")
                 if expires_at <= now:
                     conn.execute("DELETE FROM web_sessions WHERE session_id = ?", (session_id,))
                     conn.commit()
                     return None, None, web.json_response(_openai_error("登录已过期，请重新登录", code="session_expired"), status=401)
+                expected_kind = "legacy" if using_legacy_cookie else session_kind
+                if stored_kind != expected_kind:
+                    return None, None, web.json_response(
+                        _openai_error("登录态类型不匹配，请重新登录", code="session_scope_mismatch"),
+                        status=401,
+                    )
                 conn.execute("UPDATE web_sessions SET last_seen_at = ? WHERE session_id = ?", (now, session_id))
                 conn.commit()
             finally:
@@ -4030,14 +4177,40 @@ FETCH FIRST 10001 ROWS ONLY
             return None, None, web.json_response(_openai_error("账号已停用，请联系管理员", code="user_disabled"), status=403)
         return employee_id, user, None
 
+    def _expected_web_user_error(
+        self,
+        request: "web.Request",
+        employee_id: str,
+    ) -> Optional["web.Response"]:
+        expected = str(request.headers.get("X-Hermes-Expected-User") or "").strip()
+        if not expected:
+            return None
+        if self._web_conv_user(expected) is None:
+            return web.json_response(
+                _openai_error("预期用户格式不正确", code="invalid_expected_user"),
+                status=400,
+            )
+        if not hmac.compare_digest(expected, employee_id):
+            return web.json_response(
+                _openai_error(
+                    "页面用户与当前登录态不一致，请重新登录",
+                    code="session_identity_mismatch",
+                ),
+                status=409,
+            )
+        return None
+
     def _current_web_user_id_or_error(self, request: "web.Request"):
         user_id, _user, err = self._require_web_session(request)
         if err is not None:
             return None, err
+        identity_err = self._expected_web_user_error(request, user_id)
+        if identity_err is not None:
+            return None, identity_err
         return user_id, None
 
     def _require_run_owner(self, request: "web.Request", status: Dict[str, Any]):
-        user_id, _user, user_err = self._require_web_session(request)
+        user_id, user_err = self._current_web_user_id_or_error(request)
         if user_err is not None:
             return None, user_err
         owner = str((status or {}).get("owner") or "").strip()
@@ -4045,8 +4218,12 @@ FETCH FIRST 10001 ROWS ONLY
             return None, web.json_response(_openai_error("无权访问该运行任务", code="run_forbidden"), status=403)
         return user_id, None
 
-    async def _handle_web_login(self, request: "web.Request") -> "web.Response":
-        """POST /api/auth/login — validate employee ID + password, then issue a web session cookie."""
+    async def _handle_scoped_web_login(
+        self,
+        request: "web.Request",
+        *,
+        session_kind: str,
+    ) -> "web.Response":
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
@@ -4068,24 +4245,54 @@ FETCH FIRST 10001 ROWS ONLY
             return web.json_response(_openai_error("工号或密码不正确", code="invalid_credentials"), status=403)
         if not user.get("enabled", True):
             return web.json_response(_openai_error("账号已停用，请联系管理员", code="user_disabled"), status=403)
+        is_admin = employee_id in self._web_admins()
+        if session_kind == "admin" and not is_admin:
+            return web.json_response(
+                _openai_error("该账号不是管理员", code="not_admin"),
+                status=403,
+            )
         self._clear_web_login_failures(employee_id)
-        session_id = self._create_web_session(request, employee_id)
+        session_id = self._create_web_session(request, employee_id, session_kind)
         response = web.json_response({
             "object": "web_user",
-            "data": self._public_web_user(user, is_admin=employee_id in self._web_admins()),
+            "data": self._public_web_user(user, is_admin=is_admin),
         })
-        self._set_web_session_cookie(response, session_id)
+        self._set_web_session_cookie(response, session_id, session_kind)
+        if session_kind == "user":
+            response.del_cookie(self._WEB_LEGACY_SESSION_COOKIE, path="/")
         return response
+
+    async def _handle_web_login(self, request: "web.Request") -> "web.Response":
+        """POST /api/auth/login — issue a user-scoped web session cookie."""
+        return await self._handle_scoped_web_login(request, session_kind="user")
+
+    async def _handle_admin_login(self, request: "web.Request") -> "web.Response":
+        """POST /api/admin/auth/login — issue an admin-scoped web session cookie."""
+        return await self._handle_scoped_web_login(request, session_kind="admin")
 
     async def _handle_web_logout(self, request: "web.Request") -> "web.Response":
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
-        session_id = str(request.cookies.get(self._WEB_SESSION_COOKIE) or "").strip()
-        if session_id:
+        session_ids = {
+            str(request.cookies.get(self._WEB_USER_SESSION_COOKIE) or "").strip(),
+            str(request.cookies.get(self._WEB_LEGACY_SESSION_COOKIE) or "").strip(),
+        }
+        for session_id in session_ids - {""}:
             self._delete_web_sessions(session_id=session_id)
         response = web.json_response({"object": "web_session.deleted", "deleted": True})
-        self._clear_web_session_cookie(response)
+        self._clear_web_session_cookie(response, "user", clear_legacy=True)
+        return response
+
+    async def _handle_admin_logout(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        session_id = str(request.cookies.get(self._WEB_ADMIN_SESSION_COOKIE) or "").strip()
+        if session_id:
+            self._delete_web_sessions(session_id=session_id)
+        response = web.json_response({"object": "admin.web_session.deleted", "deleted": True})
+        self._clear_web_session_cookie(response, "admin")
         return response
 
     async def _handle_web_me(self, request: "web.Request") -> "web.Response":
@@ -4098,6 +4305,19 @@ FETCH FIRST 10001 ROWS ONLY
         return web.json_response({
             "object": "web_user",
             "data": self._public_web_user(user, is_admin=user_id in self._web_admins()),
+        })
+
+    async def _handle_admin_me(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        user_id, admin_err = self._require_admin(request)
+        if admin_err is not None:
+            return admin_err
+        user = self._find_web_user(user_id)
+        return web.json_response({
+            "object": "web_user",
+            "data": self._public_web_user(user or {}, is_admin=True),
         })
 
     async def _handle_list_web_users(self, request: "web.Request") -> "web.Response":
@@ -8579,6 +8799,24 @@ FETCH FIRST 10001 ROWS ONLY
     _RUN_STREAM_TTL = 300  # seconds before orphaned runs are swept
     _RUN_STATUS_TTL = 3600  # seconds to retain terminal run status for polling
 
+    @classmethod
+    def _final_llm_output(cls, result: Any) -> Tuple[str, bool]:
+        """Return the final model-authored text before post-run transforms."""
+        if not isinstance(result, dict):
+            return "", False
+        messages = result.get("messages")
+        if not isinstance(messages, list):
+            return "", False
+        for message in reversed(messages):
+            if not isinstance(message, dict) or message.get("role") != "assistant":
+                continue
+            if message.get("tool_calls"):
+                continue
+            content = cls._llm_text_content(message.get("content"))
+            if content is not None:
+                return content, True
+        return "", False
+
     def _set_run_status(self, run_id: str, status: str, **fields: Any) -> Dict[str, Any]:
         """Update pollable run status without exposing private agent objects."""
         now = time.time()
@@ -8858,7 +9096,7 @@ FETCH FIRST 10001 ROWS ONLY
         if auth_err:
             return auth_err
 
-        run_owner, _web_user, owner_err = self._require_web_session(request)
+        run_owner, owner_err = self._current_web_user_id_or_error(request)
         if owner_err is not None:
             return owner_err
 
@@ -9264,17 +9502,22 @@ FETCH FIRST 10001 ROWS ONLY
                     )
                 else:
                     final_response = result.get("final_response", "") if isinstance(result, dict) else ""
+                    llm_output, llm_output_recorded = self._final_llm_output(result)
                     q.put_nowait({
                         "event": "run.completed",
                         "run_id": run_id,
                         "timestamp": time.time(),
                         "output": final_response,
+                        "llm_output": llm_output,
+                        "llm_output_recorded": llm_output_recorded,
                         "usage": usage,
                     })
                     self._set_run_status(
                         run_id,
                         "completed",
                         output=final_response,
+                        llm_output=llm_output,
+                        llm_output_recorded=llm_output_recorded,
                         usage=usage,
                         last_event="run.completed",
                         active_tool=None,
@@ -9657,6 +9900,9 @@ FETCH FIRST 10001 ROWS ONLY
             self._app.router.add_post("/api/auth/login", self._handle_web_login)
             self._app.router.add_post("/api/auth/logout", self._handle_web_logout)
             self._app.router.add_get("/api/auth/me", self._handle_web_me)
+            self._app.router.add_post("/api/admin/auth/login", self._handle_admin_login)
+            self._app.router.add_post("/api/admin/auth/logout", self._handle_admin_logout)
+            self._app.router.add_get("/api/admin/auth/me", self._handle_admin_me)
             self._app.router.add_get("/api/users", self._handle_list_web_users)
             self._app.router.add_get(
                 "/api/admin/users/{employee_id}/conversations",

@@ -15,21 +15,36 @@ from gateway.platforms.api_server import APIServerAdapter, cors_middleware
 TEST_API_KEY = "test-api-key"
 
 
-def _headers(adapter: APIServerAdapter, employee_id: str) -> dict[str, str]:
-    session_id = f"test-session-{employee_id}"
+def _headers(
+    adapter: APIServerAdapter,
+    employee_id: str,
+    session_kind: str | None = None,
+) -> dict[str, str]:
+    session_kind = session_kind or ("admin" if employee_id == "admin" else "user")
+    session_id = f"test-session-{session_kind}-{employee_id}"
     auth_path = adapter._ensure_web_auth_db()
     now = time.time()
     with sqlite3.connect(auth_path) as conn:
         conn.execute(
             "INSERT OR REPLACE INTO web_sessions("
-            "session_id, employee_id, created_at, expires_at, last_seen_at, user_agent, ip"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (session_id, employee_id, now, now + 3600, now, "pytest", "127.0.0.1"),
+            "session_id, employee_id, session_kind, created_at, expires_at, last_seen_at, user_agent, ip"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                session_id,
+                employee_id,
+                session_kind,
+                now,
+                now + 3600,
+                now,
+                "pytest",
+                "127.0.0.1",
+            ),
         )
     return {
         "Authorization": f"Bearer {TEST_API_KEY}",
-        "Cookie": f"{adapter._WEB_SESSION_COOKIE}={session_id}",
+        "Cookie": f"{adapter._web_session_cookie_name(session_kind)}={session_id}",
         "X-Hermes-Session-Key": employee_id,
+        "X-Hermes-Expected-User": employee_id,
     }
 
 
@@ -236,7 +251,8 @@ async def test_only_admin_can_list_feedback(adapter, tmp_path, monkeypatch):
                 "/api/feedback",
                 headers=_headers(adapter, "u1001"),
             )
-            assert denied.status == 403
+            assert denied.status == 401
+            assert (await denied.json())["error"]["code"] == "not_authenticated"
 
             allowed = await client.get(
                 "/api/feedback",
@@ -296,11 +312,18 @@ async def test_admin_can_review_sanitized_user_conversations(adapter, tmp_path, 
                         {
                             "user": "Summarize today's operation.",
                             "answer": "All indicators are stable.",
+                            "llmOutput": "Raw model output.",
+                            "llmOutputRecorded": True,
                             "status": "done",
                             "reasoningText": "internal reasoning",
                             "process": [{"kind": "cmd", "text": "secret command"}],
                             "backendStatus": {"tool_calls": [{"arguments": "secret"}]},
-                        }
+                        },
+                        {
+                            "user": "Legacy question",
+                            "answer": "Legacy processed answer",
+                            "status": "done",
+                        },
                     ],
                 },
             }
@@ -313,41 +336,67 @@ async def test_admin_can_review_sanitized_user_conversations(adapter, tmp_path, 
         lambda employee_id: conversations_dir / f"{employee_id}.json",
     )
     app = _make_app(adapter)
-    async with TestClient(TestServer(app)) as client:
-        list_response = await client.get(
-            "/api/admin/users/u1001/conversations",
-            headers=_headers(adapter, "admin"),
-        )
-        assert list_response.status == 200
-        listed = (await list_response.json())["data"]
-        assert listed == [{
-            "session_id": "web-session-1",
-            "title": "Daily report",
-            "summary": "Operations review",
-            "status": "done",
-            "time": "07/16 10:20",
-            "turn_count": 1,
-            "model": "DeepSeek",
-            "expert": "Operations Expert",
-        }]
-        assert "turns" not in listed[0]
+    recovered_history = [
+        {"role": "user", "content": "Legacy question"},
+        {
+            "role": "assistant",
+            "content": "Tool narration must not be used.",
+            "tool_calls": [{"id": "call-1"}],
+        },
+        {"role": "tool", "content": "private tool output", "tool_call_id": "call-1"},
+        {"role": "assistant", "content": "Recovered raw model output."},
+    ]
+    with patch.object(adapter, "_conversation_history_for_session", return_value=recovered_history):
+        async with TestClient(TestServer(app)) as client:
+            list_response = await client.get(
+                "/api/admin/users/u1001/conversations",
+                headers=_headers(adapter, "admin"),
+            )
+            assert list_response.status == 200
+            assert list_response.headers["Cache-Control"] == "no-store"
+            listed = (await list_response.json())["data"]
+            assert listed == [{
+                "session_id": "web-session-1",
+                "title": "Daily report",
+                "summary": "Operations review",
+                "status": "done",
+                "time": "07/16 10:20",
+                "turn_count": 2,
+                "model": "DeepSeek",
+                "expert": "Operations Expert",
+            }]
+            assert "turns" not in listed[0]
 
-        detail_response = await client.get(
-            "/api/admin/users/u1001/conversations/web-session-1",
-            headers=_headers(adapter, "admin"),
-        )
-        assert detail_response.status == 200
-        detail = (await detail_response.json())["data"]
-        assert detail["turns"] == [{
-            "index": 1,
-            "user": "Summarize today's operation.",
-            "answer": "All indicators are stable.",
-            "status": "done",
-        }]
-        serialized = json.dumps(detail)
-        assert "internal reasoning" not in serialized
-        assert "secret command" not in serialized
-        assert "private.pdf" not in serialized
+            detail_response = await client.get(
+                "/api/admin/users/u1001/conversations/web-session-1",
+                headers=_headers(adapter, "admin"),
+            )
+            assert detail_response.status == 200
+            assert detail_response.headers["Cache-Control"] == "no-store"
+            detail = (await detail_response.json())["data"]
+            assert detail["turns"] == [
+                {
+                    "index": 1,
+                    "user": "Summarize today's operation.",
+                    "llm_output": "Raw model output.",
+                    "llm_output_recorded": True,
+                    "status": "done",
+                },
+                {
+                    "index": 2,
+                    "user": "Legacy question",
+                    "llm_output": "Recovered raw model output.",
+                    "llm_output_recorded": True,
+                    "status": "done",
+                },
+            ]
+            serialized = json.dumps(detail)
+            assert "All indicators are stable." not in serialized
+            assert "Legacy processed answer" not in serialized
+            assert "internal reasoning" not in serialized
+            assert "secret command" not in serialized
+            assert "private.pdf" not in serialized
+            assert "private tool output" not in serialized
 
 
 @pytest.mark.asyncio
@@ -358,7 +407,7 @@ async def test_non_admin_cannot_review_user_conversations(adapter, tmp_path, mon
     async with TestClient(TestServer(app)) as client:
         response = await client.get(
             "/api/admin/users/u1001/conversations",
-            headers=_headers(adapter, "u1001"),
+            headers=_headers(adapter, "u1001", session_kind="admin"),
         )
         assert response.status == 403
         assert (await response.json())["error"]["code"] == "not_admin"

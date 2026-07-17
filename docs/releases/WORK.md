@@ -1,5 +1,59 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-17：前后台登录态双 Cookie 隔离（✅ 已部署）
+
+- 修复前台 `/` 与后台 `/admin` 共用 `hermes_session` 导致后台登录覆盖前台身份、新会话被保存到管理员账号的问题。
+- 前台使用 `hermes_user_session`，后台使用 `hermes_admin_session`；管理员登录/退出不再影响用户端，Session 表增加 `user/admin/legacy` 类型约束。
+- 旧 Cookie 最长兼容 7 天且只能用于用户端；关键 Run、附件和会话请求增加页面预期账号校验，身份不一致返回 409，不再静默串号。
+- 前端聚焦时复核用户身份并清理旧标签状态；后台会话自动刷新、会话正文和其它业务数据保持不变。
+- 前端唯一一次构建通过，资源为 `index-CtTXVmj8.js` / `index-Gh7xDFL_.css`；生产 `py_compile`、scoped `git diff --check`、专项测试 `23/23` 和 Run 定点测试 `1/1` 通过。
+- 已重启 gateway，未 reload nginx；`web_auth.sqlite3` 备份位于 `/usr/local/lib/agent-deploy/backups/dual-web-session-cookies-20260717_154706`（目录 `0700`、文件 `0600`）。
+
+## 2026-07-17：历史会话末尾定位与懒加载（✅ 已部署）
+
+- 前台点击历史会话时改为默认展示最近一批消息并定位到最后一条回复；向上滚动接近顶部时分批补载更早消息，并保持当前阅读位置。
+- 25 轮模拟长会话验证首次只渲染最近 10 轮，向上滚动后补载为 20 轮且视口稳定；唯一一次前端构建通过，生产资源为 `index-CrKZsmKM.js` / `index-Gh7xDFL_.css`。
+- 本次只修改前端 Git 内容，不涉及后端接口、生产配置或用户会话数据；未重启 gateway、未 reload nginx，未产生非 Git backup。
+
+## 2026-07-17：后台会话 LLM 输出状态库回填（✅ 已部署）
+
+- 截图对应会话已保存 761 字前台回答，但旧浏览器标签未写入 `llmOutput` 字段；`state.db` 中仍保留该轮最后一个无工具调用的 assistant 消息，并非模型内容丢失。
+- 管理员详情在已保存字段缺失时，按用户轮次从权威 transcript 回填真实模型输出；不使用处理后的 `answer`，并排除工具调用、工具结果和 reasoning。
+- 回填仅位于管理员只读接口，普通用户保存接口不能借任意 `sessionId` 查询状态库；run 完成提取器同步兼容文本数组内容。
+- `git diff --check`、`py_compile` 和两组专项测试通过，合计 `37 passed`；截图对应真实生产会话只读验证恢复 759 字输出，未读取或打印正文。
+- 本次无前端和非 Git 数据修改，不产生 backup；已重启 gateway，未 reload nginx。
+
+## 2026-07-17：后台会话自动同步（✅ 已部署）
+
+- 生产文件确认新会话已在 11:07 写入 `admin` 账号，后台内容并非静态；问题是查看页只在首次打开时请求一次，打开后没有任何同步触发。
+- 仅在管理员查看某个用户、会话管理页处于可见状态时每 5 秒刷新该用户摘要；选中会话的轮数、状态或时间变化时才刷新详情，不轮询其他用户和正文。
+- 窗口重新聚焦和重新进入会话标签时立即同步，查看页增加手动刷新图标；历史管理继续使用 GET，不使用 SSE、不调用模型。
+- `git diff --check` 和唯一一次前端构建通过，共 614 个模块；资源为 `index-CPbs0MFI.js` / `index-Gh7xDFL_.css`。
+- 本次只修改前端 Git 内容与可重建资源，不修改生产会话数据或配置，不产生非 Git backup，不重启 gateway、不 reload nginx。
+
+## 2026-07-17：前后台会话同步与账号隔离修复（✅ 已部署）
+
+- 确认后台接口并非固定数据，而是前台为新账号注入 5 条演示任务并保存到生产文件；同时异步加载和 600ms 防抖保存未绑定任务所属工号，生产已出现跨账号重复 `sessionId`。
+- 新账号改为空列表，旧无 `sessionId` 演示项在加载时过滤；增加任务所属工号、加载代次和保存就绪状态，阻断过期响应与跨账号延迟保存。
+- 新建会话和追问立即保存，后续流式变化继续防抖；保存按快照串行执行并检查 HTTP 状态，退出登录等待最终快照落盘。
+- 不自动删除无法判定真实归属的历史重复会话；生产会话 JSON 已备份到 `/usr/local/lib/agent-deploy/backups/conversation-sync-isolation-20260717_105338`（目录 `0700`、文件 `0600`）。
+- 前端唯一一次构建通过，资源为 `index-2WYhcfwc.js` / `index-CQl0uvEE.css`；已部署且浏览器后台路由正常挂载，控制台无 warning/error，未重启 gateway、未 reload nginx。
+
+## 2026-07-17：后台会话刷新缓存修复（✅ 已部署）
+
+- 生产会话文件检查确认新对话已成功写入，后台未显示是管理员摘要/详情 GET 使用默认浏览器缓存策略造成的旧数据命中。
+- 前端两个请求增加 `cache: no-store`，后端成功响应增加 `Cache-Control: no-store`；不改会话数据、权限或 LLM 输出采集。
+- 前后端 `git diff --check`、唯一一次前端构建、生产 `py_compile` 和用户支持专项测试 `14/14` 通过；生产资源为 `index-Cq120Z2W.js` / `index-CQl0uvEE.css`。
+- gateway/nginx active，首页和 `/health` 200，未登录 `/api/auth/me` 401，资源 MIME 和浏览器挂载正常。gateway PID `1177707`、`Result=success`、`NRestarts=0`；未 reload nginx，未产生非 Git backup。
+
+## 2026-07-17：后台会话 LLM 原始输出与卡片自适应（✅ 已部署）
+
+- 修正“LLM 输出”口径：从 run 本轮消息中提取最后一个不带工具调用的 assistant `content`，位于 TL-Agent 页脚、异常解释和插件转换之前；仍保留推理隔离和密钥脱敏。
+- 新字段经 `run.completed` SSE 与状态轮询同时传递，前台按轮保存；后台详情不再回退展示处理后的最终回复。
+- 历史会话明确显示未记录，不能从 `answer` 反推；短问答卡片改为内容高度自适应，长文本继续换行和区域滚动。
+- 前后端 `git diff --check`、唯一一次前端构建和生产 `py_compile` 已通过；run 生命周期与用户支持专项测试 `36/36` 通过。桌面/720px 窄屏布局实测单句卡约 80.6px 高且无横向溢出。
+- 生产资源为 `index-CxzqnoJy.js` / `index-CQl0uvEE.css`；gateway/nginx active，首页和 `/health` 200，未登录 `/api/auth/me` 401，资源 MIME 和浏览器挂载正常。gateway 新进程 PID `1168931`、`Result=success`、`NRestarts=0`；未 reload nginx，未产生非 Git backup。
+
 ## 2026-07-16：后台会话管理 v1（✅ 已部署）
 
 - 后台新增独立“会话管理”导航和 `/admin/conversations` 路由；用户列表复用用户管理的筛选、字段与服务端分页，每行只提供“查看会话”。

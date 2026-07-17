@@ -22,13 +22,14 @@ def _headers(adapter: APIServerAdapter, employee_id: str) -> dict[str, str]:
     with sqlite3.connect(adapter._ensure_web_auth_db()) as conn:
         conn.execute(
             "INSERT OR REPLACE INTO web_sessions("
-            "session_id, employee_id, created_at, expires_at, last_seen_at, user_agent, ip"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (session_id, employee_id, now, now + 3600, now, "pytest", "127.0.0.1"),
+            "session_id, employee_id, session_kind, created_at, expires_at, last_seen_at, user_agent, ip"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (session_id, employee_id, "admin", now, now + 3600, now, "pytest", "127.0.0.1"),
         )
     return {
         "Authorization": f"Bearer {TEST_API_KEY}",
-        "Cookie": f"{adapter._WEB_SESSION_COOKIE}={session_id}",
+        "Cookie": f"{adapter._WEB_ADMIN_SESSION_COOKIE}={session_id}",
+        "X-Hermes-Expected-User": employee_id,
     }
 
 
