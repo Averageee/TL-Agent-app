@@ -3,7 +3,7 @@
 import json
 import sqlite3
 import time
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from aiohttp import web
@@ -71,6 +71,20 @@ def _make_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_get("/api/skills/{name}/versions", adapter._handle_list_web_skill_versions)
     app.router.add_post("/api/skills/{name}/rollback", adapter._handle_rollback_web_skill)
     app.router.add_put("/api/skills/{name}", adapter._handle_update_web_skill)
+    app.router.add_get("/api/business-systems", adapter._handle_list_business_systems)
+    app.router.add_post("/api/business-systems", adapter._handle_create_business_system)
+    app.router.add_post(
+        "/api/business-systems/{system_id}/discover",
+        adapter._handle_discover_business_system,
+    )
+    app.router.add_post(
+        "/api/business-systems/{system_id}/test",
+        adapter._handle_test_business_system,
+    )
+    app.router.add_delete(
+        "/api/business-systems/{system_id}",
+        adapter._handle_delete_business_system,
+    )
     return app
 
 
@@ -154,6 +168,63 @@ async def test_session_key_header_does_not_authenticate(adapter):
         )
         assert response.status == 401
         assert (await response.json())["error"]["code"] == "not_authenticated"
+
+
+@pytest.mark.asyncio
+async def test_business_system_connection_endpoints_use_authenticated_plugin_dispatch(adapter):
+    calls = []
+
+    async def dispatch(user, args):
+        calls.append((user, args))
+        if args["action"] == "list_systems":
+            return {"success": True, "systems": []}
+        if args["action"] == "register_and_discover":
+            return {"success": True, "system": {"id": args["system_id"]}, "count": 1}
+        if args["action"] == "discover_openapi":
+            return {"success": True, "count": 1, "operations": [{"id": "levels"}]}
+        if args["action"] == "test_connection":
+            return {"success": True, "reachable": True, "operation_id": "levels"}
+        return {"success": True, "deleted": args["system_id"]}
+
+    app = _make_app(adapter)
+    with patch.object(adapter, "_run_business_system_action", new=AsyncMock(side_effect=dispatch)):
+        async with TestClient(TestServer(app)) as client:
+            headers = _headers(adapter, "u1001")
+            listed = await client.get("/api/business-systems", headers=headers)
+            created = await client.post(
+                "/api/business-systems",
+                headers=headers,
+                json={
+                    "system_id": "plant-a",
+                    "name": "Plant A",
+                    "base_url": "https://plant.example.com",
+                    "auth_type": "form",
+                    "username": "reader",
+                    "password": "secret",
+                    "ignored": "not-forwarded",
+                },
+            )
+            discovered = await client.post(
+                "/api/business-systems/plant-a/discover",
+                headers=headers,
+                json={},
+            )
+            tested = await client.post(
+                "/api/business-systems/plant-a/test",
+                headers=headers,
+            )
+            deleted = await client.delete("/api/business-systems/plant-a", headers=headers)
+
+    assert listed.status == 200
+    assert created.status == 201
+    assert discovered.status == 200
+    assert tested.status == 200
+    assert deleted.status == 200
+    assert [item[1]["action"] for item in calls] == [
+        "list_systems", "register_and_discover", "discover_openapi", "test_connection", "delete_system",
+    ]
+    assert calls[1][0] == "u1001"
+    assert "ignored" not in calls[1][1]
 
 
 @pytest.mark.asyncio

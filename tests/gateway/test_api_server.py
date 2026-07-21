@@ -2980,6 +2980,38 @@ class TestCORS:
             assert resp.headers.get("Access-Control-Allow-Origin") is None
 
     @pytest.mark.asyncio
+    async def test_same_origin_lab_proxy_request_is_allowed(self, adapter):
+        app = web.Application(middlewares=[cors_middleware])
+        app["api_server_adapter"] = adapter
+        app.router.add_post("/lab-api/water/login", lambda _request: web.json_response({"ok": True}))
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                "/lab-api/water/login",
+                headers={
+                    "Host": "127.0.0.1",
+                    "Origin": "http://127.0.0.1",
+                    "X-Forwarded-Proto": "http",
+                },
+            )
+            assert resp.status == 200
+
+    @pytest.mark.asyncio
+    async def test_lab_proxy_request_rejects_mismatched_origin(self, adapter):
+        app = web.Application(middlewares=[cors_middleware])
+        app["api_server_adapter"] = adapter
+        app.router.add_post("/lab-api/water/login", lambda _request: web.json_response({"ok": True}))
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                "/lab-api/water/login",
+                headers={
+                    "Host": "127.0.0.1",
+                    "Origin": "http://evil.example",
+                    "X-Forwarded-Proto": "http",
+                },
+            )
+            assert resp.status == 403
+
+    @pytest.mark.asyncio
     async def test_cors_options_preflight_rejected_by_default(self, adapter):
         """Browser preflight is rejected unless CORS is explicitly configured."""
         app = _create_app(adapter)

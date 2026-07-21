@@ -8,6 +8,8 @@ import logging
 import os
 import re
 import threading
+from dataclasses import replace
+from datetime import date, datetime, timedelta
 from typing import Any, Dict
 
 from hermes_constants import get_hermes_home
@@ -19,6 +21,7 @@ from .connectors import (
     list_connector_types,
     normalize_http_base_url,
 )
+from .discovery import semantic_tags
 from .models import (
     CredentialRef,
     OperationCatalog,
@@ -158,7 +161,7 @@ def _delete_credentials(profile: SystemProfile) -> None:
 
 
 def _credentials_match(auth_type: str, credentials: Dict[str, str]) -> bool:
-    if auth_type == "basic":
+    if auth_type in {"basic", "form"}:
         return bool(credentials.get("username") and credentials.get("password"))
     if auth_type == "bearer":
         return bool(credentials.get("token"))
@@ -192,10 +195,23 @@ def _manual_operation(args: Dict[str, Any], profile: SystemProfile) -> Operation
             if str(name).strip()
         ),
         rows_path=str(args.get("rows_path") or "").strip()[:240],
+        source="manual",
+        tags=semantic_tags(str(args.get("summary") or ""), path),
+        confidence=1.0,
     )
 
 
-def _register(args: Dict[str, Any], user: str) -> Dict[str, Any]:
+def _prepare_registration(
+    args: Dict[str, Any],
+    user: str,
+) -> tuple[
+    SystemProfile,
+    OperationDefinition | None,
+    Dict[str, str],
+    Dict[str, str],
+    SystemProfile | None,
+    bool,
+]:
     system_id = str(args.get("system_id") or "").strip()
     name = str(args.get("name") or system_id).strip()
     auth_type = str(args.get("auth_type") or "none").strip().lower()
@@ -204,8 +220,8 @@ def _register(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         raise ValueError("system_id must contain only letters, digits, '-' or '_'")
     if not name or len(name) > 100:
         raise ValueError("name is required and must be at most 100 characters")
-    if auth_type not in {"none", "basic", "bearer", "api_key"}:
-        raise ValueError("auth_type must be none, basic, bearer or api_key")
+    if auth_type not in {"none", "basic", "bearer", "api_key", "form"}:
+        raise ValueError("auth_type must be none, basic, bearer, api_key or form")
     if connector_type not in list_connector_types():
         raise ValueError(f"unsupported connector_type={connector_type}")
     base_url = normalize_http_base_url(str(args.get("base_url") or ""))
@@ -234,6 +250,10 @@ def _register(args: Dict[str, Any], user: str) -> Dict[str, Any]:
             "system_id already exists with a different Base URL, connector or authentication; "
             "use a new system_id, or ask the user to explicitly approve replace_existing=true"
         )
+    connector_config = (
+        dict(existing.connector_config) if existing and not identity_changed else {}
+    )
+    connector_config["api_key_header"] = api_key_header if auth_type == "api_key" else ""
     profile = SystemProfile(
         id=system_id,
         name=name,
@@ -242,7 +262,7 @@ def _register(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         credential=CredentialRef(provider=provider, auth_type=auth_type),
         verify_tls=args.get("verify_tls") is not False,
         timeout_seconds=timeout_seconds,
-        connector_config={"api_key_header": api_key_header if auth_type == "api_key" else ""},
+        connector_config=connector_config,
         operation_catalog=(
             existing.operation_catalog if existing and not identity_changed else OperationCatalog()
         ),
@@ -268,10 +288,14 @@ def _register(args: Dict[str, Any], user: str) -> Dict[str, Any]:
     existing_credentials = _read_credentials(profile)
     if not _credentials_match(auth_type, secret) and not _credentials_match(auth_type, existing_credentials):
         raise ValueError(f"credentials are required for auth_type={auth_type}")
-    if auth_type != "none" and _credentials_match(auth_type, secret):
-        _write_credentials(profile, secret)
-    profiles[system_id] = profile
-    _save_user_profiles(user, profiles)
+    return profile, operation, secret, existing_credentials, existing, identity_changed
+
+
+def _registration_result(
+    profile: SystemProfile,
+    operation: OperationDefinition | None,
+    identity_changed: bool,
+) -> Dict[str, Any]:
     message = "系统连接已保存，凭据不会在结果中回显。"
     if identity_changed:
         message += "连接地址或连接器已变化，旧接口目录和工作流已清空。"
@@ -282,6 +306,87 @@ def _register(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         "operations_reset": identity_changed,
         "saved_operation": operation.to_dict() if operation is not None else None,
         "message": message,
+    }
+
+
+def _commit_registration(
+    user: str,
+    profile: SystemProfile,
+    operation: OperationDefinition | None,
+    secret: Dict[str, str],
+    existing_credentials: Dict[str, str],
+    existing: SystemProfile | None,
+    identity_changed: bool,
+) -> Dict[str, Any]:
+    auth_type = profile.credential.auth_type
+    credentials_changed = auth_type != "none" and _credentials_match(auth_type, secret)
+    if credentials_changed:
+        _write_credentials(profile, secret)
+    try:
+        profiles = _user_profiles(user)
+        if existing is None and profile.id in profiles:
+            raise ValueError("system_id was registered concurrently; use a new system_id")
+        profiles[profile.id] = profile
+        _save_user_profiles(user, profiles)
+    except Exception:
+        if credentials_changed:
+            try:
+                if existing is not None and existing_credentials:
+                    _write_credentials(existing, existing_credentials)
+                else:
+                    _delete_credentials(profile)
+            except Exception:
+                logger.error(
+                    "Could not roll back business system credentials user=%s system=%s",
+                    user,
+                    profile.id,
+                    exc_info=True,
+                )
+        raise
+    return _registration_result(profile, operation, identity_changed)
+
+
+def _register(args: Dict[str, Any], user: str) -> Dict[str, Any]:
+    prepared = _prepare_registration(args, user)
+    return _commit_registration(user, *prepared)
+
+
+def _register_and_discover(args: Dict[str, Any], user: str) -> Dict[str, Any]:
+    profile, operation, secret, existing_credentials, existing, identity_changed = (
+        _prepare_registration(args, user)
+    )
+    credentials = (
+        secret
+        if _credentials_match(profile.credential.auth_type, secret)
+        else existing_credentials
+    )
+    discovered = get_connector(profile.connector_type).discover(
+        profile,
+        credentials,
+        source_hint=str(args.get("openapi_path") or "").strip(),
+    )
+    if not discovered.catalog.operations:
+        raise ConnectorError("controlled discovery found no readable operations")
+    profile.operation_catalog = discovered.catalog
+    if discovered.connector_config:
+        profile.connector_config = dict(discovered.connector_config)
+    saved = _commit_registration(
+        user,
+        profile,
+        operation,
+        secret,
+        existing_credentials,
+        existing,
+        identity_changed,
+    )
+    operations = [item.to_dict() for item in discovered.catalog.operations]
+    return {
+        **saved,
+        "system_id": profile.id,
+        "source": discovered.source,
+        "count": len(operations),
+        "operations": operations,
+        "message": "系统连接、凭据引用和只读接口目录已一次性保存。",
     }
 
 
@@ -315,6 +420,8 @@ def _discover(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         source_hint=str(args.get("openapi_path") or "").strip(),
     )
     profile.operation_catalog = result.catalog
+    if result.connector_config:
+        profile.connector_config = dict(result.connector_config)
     profiles[profile.id] = profile
     _save_user_profiles(user, profiles)
     operations = [item.to_dict() for item in result.catalog.operations]
@@ -332,7 +439,7 @@ def _save_operation(args: Dict[str, Any], user: str) -> Dict[str, Any]:
 
 
 def _call(args: Dict[str, Any], user: str) -> Dict[str, Any]:
-    _profiles, profile = _profile(args, user)
+    profiles, profile = _profile(args, user)
     operation_id = str(args.get("operation_id") or "").strip()
     operation = profile.operation_catalog.get(operation_id)
     if operation is None or operation.method != "GET":
@@ -346,13 +453,189 @@ def _call(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         operation,
         params,
     )
+    if result.rows_path and (
+        result.rows_path != operation.rows_path
+        or tuple(result.fields) != tuple(operation.response_fields)
+    ):
+        operation = replace(
+            operation,
+            rows_path=result.rows_path,
+            response_fields=tuple(result.fields),
+            tags=semantic_tags(
+                operation.summary,
+                operation.path,
+                " ".join(result.fields),
+            ),
+        )
+        profile.operation_catalog.upsert(operation)
+        profiles[profile.id] = profile
+        _save_user_profiles(user, profiles)
     return {
         "system_id": profile.id,
         "system_name": profile.name,
         "operation_id": operation_id,
         "count": result.count,
         "truncated": result.truncated,
+        "rows_path": result.rows_path,
+        "fields": list(result.fields),
         "data": result.data,
+    }
+
+
+def _test_connection(args: Dict[str, Any], user: str) -> Dict[str, Any]:
+    _profiles, profile = _profile(args, user)
+    operations = list(profile.operation_catalog.operations)
+    if not operations:
+        raise ValueError("business system has no discovered or manually configured read-only operations")
+    operation_id = str(args.get("operation_id") or "").strip()
+    operation = profile.operation_catalog.get(operation_id) if operation_id else operations[0]
+    if operation is None or operation.method != "GET":
+        raise ValueError("read-only operation not found")
+    overrides = args.get("params") or {}
+    if not isinstance(overrides, dict):
+        raise ValueError("params must be an object")
+    params = _query_params(profile, operation, "近七天数据", overrides)
+    result = get_connector(profile.connector_type).call(
+        profile,
+        _read_credentials(profile),
+        operation,
+        params,
+    )
+    return {
+        "system_id": profile.id,
+        "operation_id": operation.id,
+        "reachable": True,
+        "count": result.count,
+        "rows_path": result.rows_path,
+        "fields": list(result.fields),
+    }
+
+
+_QUERY_GROUPS = {
+    "water_level": ("water level", "waterlevel", "level", "水位", "液位", "池位"),
+    "flow": ("flow", "流量", "水量"),
+    "pressure": ("pressure", "压力"),
+    "quality": ("quality", "cod", "氨氮", "总磷", "水质"),
+    "inventory": ("inventory", "stock", "库存", "仓储"),
+    "asset": ("asset", "device", "equipment", "资产", "设备"),
+    "customer": ("customer", "crm", "客户"),
+}
+
+
+def _query_operation(profile: SystemProfile, query: str) -> OperationDefinition:
+    operations = list(profile.operation_catalog.operations)
+    if not operations:
+        raise ValueError("business system has no discovered read-only operations")
+    lowered = query.lower()
+    query_tags = set(semantic_tags(query))
+    query_words = {
+        word for word in re.findall(r"[a-zA-Z][a-zA-Z0-9_-]{2,}", lowered)
+        if word not in {"the", "and", "from", "with", "table", "data"}
+    }
+
+    scored = []
+    for operation in operations:
+        haystack = " ".join([
+            operation.id,
+            operation.summary,
+            operation.path,
+            " ".join(operation.response_fields),
+            " ".join(operation.tags),
+        ]).lower()
+        score = sum(2 for word in query_words if word in haystack)
+        score += 8 * len(query_tags.intersection(operation.tags))
+        for tag, synonyms in _QUERY_GROUPS.items():
+            if any(word in lowered for word in synonyms) and tag in operation.tags:
+                score += 12
+        score += int(operation.confidence * 2)
+        scored.append((score, operation))
+    scored.sort(key=lambda item: (item[0], item[1].confidence), reverse=True)
+    best_score, best = scored[0]
+    if len(scored) > 1 and best_score <= 2:
+        raise ValueError("the request does not match a discovered read-only operation with enough confidence")
+    if len(scored) > 1 and best_score == scored[1][0] and best_score < 10:
+        raise ValueError("multiple discovered operations match the request; a more specific metric is required")
+    return best
+
+
+def _format_date(value: date, value_format: str, *, end: bool = False) -> Any:
+    normalized = str(value_format or "").lower()
+    if "unix" in normalized or "epoch" in normalized:
+        point = datetime.combine(value, datetime.max.time() if end else datetime.min.time())
+        return int(point.timestamp() * (1000 if "ms" in normalized else 1))
+    if "time" in normalized:
+        suffix = "T23:59:59" if end else "T00:00:00"
+        return f"{value.isoformat()}{suffix}"
+    return value.isoformat()
+
+
+def _query_params(
+    profile: SystemProfile,
+    operation: OperationDefinition,
+    query: str,
+    overrides: Dict[str, Any],
+) -> Dict[str, Any]:
+    params = dict(overrides)
+    today = datetime.now().astimezone().date()
+    days_match = re.search(r"(?:近|最近|过去|last|past)\s*(\d{1,3})\s*(?:天|日|days?)", query, re.IGNORECASE)
+    days = max(1, min(366, int(days_match.group(1)))) if days_match else 7
+    start = today - timedelta(days=days - 1)
+    for parameter in operation.parameters:
+        if parameter.name in params:
+            continue
+        name = parameter.name.lower().replace("-", "_")
+        if any(part in name for part in ("start", "begin", "from", "since")):
+            params[parameter.name] = _format_date(start, parameter.value_format)
+        elif any(part in name for part in ("end", "until", "finish", "to_date")):
+            params[parameter.name] = _format_date(today, parameter.value_format, end=True)
+        elif name in {"date", "day", "stat_date"}:
+            params[parameter.name] = _format_date(start, parameter.value_format)
+        elif name in {"page", "page_no", "pageno", "current_page"}:
+            params[parameter.name] = 1
+        elif name in {"page_size", "pagesize", "limit", "size"}:
+            params[parameter.name] = 200
+        elif parameter.location == "path" and any(part in name for part in ("plant", "site", "factory", "system")):
+            params[parameter.name] = profile.id
+        elif parameter.required:
+            raise ValueError(f"discovered operation requires an unresolved parameter: {parameter.name}")
+    return params
+
+
+def _auto_query(args: Dict[str, Any], user: str) -> Dict[str, Any]:
+    profiles, profile = _profile(args, user)
+    refreshed = False
+    if args.get("refresh_discovery") is True or not profile.operation_catalog.operations:
+        discovery = get_connector(profile.connector_type).discover(
+            profile,
+            _read_credentials(profile),
+            source_hint=str(args.get("openapi_path") or "").strip(),
+        )
+        profile.operation_catalog = discovery.catalog
+        if discovery.connector_config:
+            profile.connector_config = dict(discovery.connector_config)
+        profiles[profile.id] = profile
+        _save_user_profiles(user, profiles)
+        refreshed = True
+    query = str(args.get("query") or "").strip()
+    if not query:
+        raise ValueError("query is required for auto_query")
+    operation = _query_operation(profile, query)
+    overrides = args.get("params") or {}
+    if not isinstance(overrides, dict):
+        raise ValueError("params must be an object")
+    params = _query_params(profile, operation, query, overrides)
+    called = _call({
+        "system_id": profile.id,
+        "operation_id": operation.id,
+        "params": params,
+    }, user)
+    return {
+        **called,
+        "query": query,
+        "discovery_refreshed": refreshed,
+        "selected_operation": operation.to_dict(),
+        "resolved_params": params,
+        "message": "已通过受控发现目录选择只读接口并完成查询。",
     }
 
 
@@ -384,6 +667,8 @@ def _handle(args: Dict[str, Any], **_kwargs) -> str:
     try:
         if action == "register_system":
             result = _register(args, user)
+        elif action == "register_and_discover":
+            result = _register_and_discover(args, user)
         elif action == "list_systems":
             result = {"systems": [_public_profile(item) for item in _user_profiles(user).values()]}
         elif action == "delete_system":
@@ -400,6 +685,10 @@ def _handle(args: Dict[str, Any], **_kwargs) -> str:
             result = _save_operation(args, user)
         elif action == "call_operation":
             result = _call(args, user)
+        elif action == "test_connection":
+            result = _test_connection(args, user)
+        elif action == "auto_query":
+            result = _auto_query(args, user)
         elif action == "export_xlsx":
             result = _export(args, user)
         else:
@@ -415,14 +704,11 @@ BUSINESS_SYSTEM_SCHEMA = {
     "function": {
         "name": "business_system",
         "description": (
-            "管理并调用当前用户的异构业务 REST 系统。可登记系统与凭据、自动发现 OpenAPI GET 接口、"
-            "保存自定义只读接口、查询数据并生成 Excel。凭据只在 register_system 时接收，之后只使用 system_id；"
-            "用户已经提供明确的 operation_id、GET path、参数或 rows_path 时，应在 register_system 同一次调用中传入，"
-            "或紧接着调用 save_operation，不得再尝试 discover_openapi；"
-            "已有 system_id 的 Base URL、连接器或认证方式不得静默覆盖；replace_existing 只能在用户明确同意覆盖后设为 true，"
-            "发生冲突时不得自行重试覆盖；"
-            "不得在回答中复述密码、Token 或 API Key。OpenAPI 发现失败时应向用户索要接口文档或明确的 GET 路径，"
-            "不得改用 terminal、browser、web_extract 或猜测路径扫描目标系统。"
+            "调用当前用户已在网页中安全连接的异构业务 REST 系统。优先使用 auto_query 根据自然语言要求"
+            "受控发现 OpenAPI 或真实网页只读请求、选择接口、解析时间参数并查询数据；"
+            "也可列出目录、执行已知只读操作并生成 Excel。凭据不会暴露给模型，调用时只使用 system_id；"
+            "不得在回答中复述密码、Token 或 API Key。自动发现只允许工具内部执行同源、限量、只读的标准文档和"
+            "浏览器网络证据采集，不得改用其他工具猜测路径、端口或子域名。"
         ),
         "parameters": {
             "type": "object",
@@ -430,39 +716,18 @@ BUSINESS_SYSTEM_SCHEMA = {
                 "action": {
                     "type": "string",
                     "enum": [
-                        "register_system", "list_systems", "delete_system", "discover_openapi",
-                        "list_operations", "save_operation", "call_operation", "export_xlsx",
+                        "list_systems", "list_operations", "call_operation", "auto_query", "export_xlsx",
                     ],
                 },
                 "system_id": {"type": "string", "description": "稳定的系统 ID，例如 plant-a。"},
-                "name": {"type": "string", "description": "系统显示名称。"},
-                "connector_type": {"type": "string", "enum": ["rest_json"]},
-                "base_url": {"type": "string", "description": "系统 http(s) 根地址。"},
-                "auth_type": {"type": "string", "enum": ["none", "basic", "bearer", "api_key"]},
-                "username": {"type": "string"},
-                "password": {"type": "string"},
-                "token": {"type": "string"},
-                "api_key": {"type": "string"},
-                "api_key_header": {"type": "string"},
-                "verify_tls": {"type": "boolean"},
-                "timeout_seconds": {"type": "integer"},
-                "replace_existing": {
-                    "type": "boolean",
-                    "description": "危险覆盖开关；仅在用户明确同意替换已有同 ID 系统后设为 true。",
-                },
                 "openapi_path": {"type": "string", "description": "同一系统域名下的 OpenAPI JSON 路径。"},
                 "operation_id": {
                     "type": "string",
-                    "description": "只读操作 ID；register_system 可与 path 一起传入并原子保存手工接口。",
+                    "description": "已发现的只读操作 ID。",
                 },
-                "path": {
-                    "type": "string",
-                    "description": "以 / 开头的只读 GET 接口路径；已知时不要调用 OpenAPI 发现。",
-                },
-                "summary": {"type": "string"},
-                "parameter_names": {"type": "array", "items": {"type": "string"}},
-                "rows_path": {"type": "string", "description": "响应中数组的点分路径，例如 data.records。"},
                 "params": {"type": "object", "additionalProperties": True},
+                "query": {"type": "string", "description": "用户的自然语言数据要求，供 auto_query 选择接口和解析参数。"},
+                "refresh_discovery": {"type": "boolean"},
                 "title": {"type": "string", "description": "Excel 文件标题。"},
                 "columns": {
                     "type": "array",

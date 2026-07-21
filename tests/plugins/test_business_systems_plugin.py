@@ -90,6 +90,41 @@ class _BusinessHandler(BaseHTTPRequestHandler):
                 return
             self._json({"result": {"devices": [{"asset": "compressor-a", "utilization": 82.4}]}})
             return
+        if parsed.path == "/api/levels":
+            if self.headers.get("Authorization") != "Bearer discovered-water-token":
+                self._json({"error": "unauthorized"}, status=401)
+                return
+            query = parse_qs(parsed.query)
+            self._json({
+                "data": {
+                    "series": [{
+                        "stationName": "intake",
+                        "collectTime": query.get("startTime", [""])[0],
+                        "waterLevel": 2.52,
+                        "unit": "m",
+                    }]
+                }
+            })
+            return
+        if parsed.path == "/paged":
+            query = parse_qs(parsed.query)
+            page = int(query.get("page", ["1"])[0])
+            rows = [{"value": index} for index in range(1, 6)]
+            start = (page - 1) * 2
+            self._json({"data": {"rows": rows[start:start + 2]}, "paging": {"total": len(rows)}})
+            return
+        self._json({"error": "not found"}, status=404)
+
+    def do_POST(self):
+        parsed = urlsplit(self.path)
+        if parsed.path == "/api/login":
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            if body != {"username": "water-user", "password": "water-pass"}:
+                self._json({"error": "unauthorized"}, status=401)
+                return
+            self._json({"access_token": "discovered-water-token", "token_type": "bearer"})
+            return
         self._json({"error": "not found"}, status=404)
 
 
@@ -97,7 +132,7 @@ def _call(plugin, **args):
     return json.loads(plugin._handle(args))
 
 
-def test_register_exposes_business_action_schema():
+def test_tool_schema_exposes_safe_high_level_actions_only():
     plugin = _load_plugin()
     captured = {}
 
@@ -110,9 +145,10 @@ def test_register_exposes_business_action_schema():
     schema = captured["schema"]
     assert schema["name"] == "business_system"
     assert schema["parameters"]["required"] == ["action"]
-    assert "register_system" in schema["parameters"]["properties"]["action"]["enum"]
-    assert schema["parameters"]["properties"]["connector_type"]["enum"] == ["rest_json"]
-    assert schema["parameters"]["properties"]["replace_existing"]["type"] == "boolean"
+    assert "register_system" not in schema["parameters"]["properties"]["action"]["enum"]
+    assert "register_and_discover" not in schema["parameters"]["properties"]["action"]["enum"]
+    assert "auto_query" in schema["parameters"]["properties"]["action"]["enum"]
+    assert "password" not in schema["parameters"]["properties"]
     assert "function" not in schema
 
 
@@ -204,7 +240,7 @@ def test_legacy_profile_migrates_when_saved(tmp_path, monkeypatch):
 
     migrated = json.loads((tmp_path / "business_systems.json").read_text(encoding="utf-8"))
     stored = migrated["u1001"]["legacy-system"]
-    assert stored["schema_version"] == 1
+    assert stored["schema_version"] == 2
     assert stored["connector_type"] == "rest_json"
     assert stored["credential"]["provider"] != "custom:web-business-other-user"
     assert stored["operation_catalog"]["operations"][0]["id"] == "legacyList"
@@ -231,6 +267,75 @@ def test_connector_registry_and_path_boundary():
         plugin.get_connector("unknown")
 
 
+def test_atomic_registration_failure_does_not_persist_profile_or_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    plugin = _load_plugin()
+    credential_writes = []
+
+    def fail_discovery(*_args, **_kwargs):
+        raise plugin.ConnectorError("discovery failed")
+
+    monkeypatch.setattr(plugin.get_connector("rest_json"), "discover", fail_discovery)
+    monkeypatch.setattr(plugin, "_write_credentials", lambda *_args: credential_writes.append(True))
+    tokens = set_session_vars(user_id="u1001")
+    try:
+        result = _call(
+            plugin,
+            action="register_and_discover",
+            system_id="atomic-failure",
+            name="Atomic Failure",
+            base_url="https://system.internal",
+            auth_type="bearer",
+            token="temporary-secret",
+        )
+        listed = _call(plugin, action="list_systems")
+    finally:
+        clear_session_vars(tokens)
+
+    assert result == {"success": False, "error": "discovery failed"}
+    assert listed == {"success": True, "systems": []}
+    assert credential_writes == []
+    assert not (tmp_path / "business_systems.json").exists()
+
+
+def test_rest_connector_paginates_registered_read_operation():
+    plugin = _load_plugin()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _BusinessHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        profile = plugin.SystemProfile(
+            id="paged-system",
+            name="Paged System",
+            connector_type="rest_json",
+            base_url=f"http://127.0.0.1:{server.server_port}",
+            credential=plugin.CredentialRef("custom:web-business-test", "none"),
+        )
+        operation = plugin.OperationDefinition(
+            id="listRows",
+            method="GET",
+            path="/paged",
+            parameters=(
+                plugin.OperationParameter("page"),
+                plugin.OperationParameter("page_size"),
+            ),
+            rows_path="data.rows",
+        )
+        result = plugin.get_connector("rest_json").call(
+            profile,
+            {},
+            operation,
+            {"page": 1, "page_size": 2},
+        )
+
+        assert result.count == 5
+        assert result.data[-1] == {"value": 5}
+        assert result.truncated is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_heterogeneous_system_discovery_query_and_excel(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     plugin = _load_plugin()
@@ -240,6 +345,21 @@ def test_heterogeneous_system_discovery_query_and_excel(tmp_path, monkeypatch):
     base_url = f"http://127.0.0.1:{server.server_port}"
     session_tokens = set_session_vars(user_id="u1001", session_id="session-business")
     try:
+        atomic = _call(
+            plugin,
+            action="register_and_discover",
+            system_id="atomic-plant",
+            name="Atomic Plant",
+            base_url=base_url,
+            auth_type="basic",
+            username="basic-user",
+            password="basic-pass",
+        )
+        assert atomic["success"] is True
+        assert atomic["count"] == 1
+        assert atomic["operations"][0]["id"] == "getPlantLevels"
+        assert "basic-pass" not in json.dumps(atomic)
+
         first = _call(
             plugin,
             action="register_system",
@@ -286,6 +406,18 @@ def test_heterogeneous_system_discovery_query_and_excel(tmp_path, monkeypatch):
         assert discovered["count"] == 1
         assert discovered["operations"][0]["id"] == "getPlantLevels"
 
+        automatic = _call(
+            plugin,
+            action="auto_query",
+            system_id="plant-a",
+            query="把近七天水位数据以表格形式列举出来",
+        )
+        assert automatic["success"] is True
+        assert automatic["selected_operation"]["id"] == "getPlantLevels"
+        assert automatic["resolved_params"]["plant"] == "plant-a"
+        assert automatic["data"][0]["waterLevel"] == 2.7
+        assert automatic["rows_path"] == "payload.records"
+
         _call(
             plugin,
             action="save_operation",
@@ -311,6 +443,18 @@ def test_heterogeneous_system_discovery_query_and_excel(tmp_path, monkeypatch):
             path="/asset-data",
             rows_path="result.devices",
         )
+
+        tested = _call(plugin, action="test_connection", system_id="plant-b")
+        assert tested == {
+            "success": True,
+            "system_id": "plant-b",
+            "operation_id": "manualLevels",
+            "reachable": True,
+            "count": 1,
+            "rows_path": "rows",
+            "fields": ["site", "value"],
+        }
+        assert "data" not in tested
 
         result_a = _call(
             plugin,
@@ -494,3 +638,113 @@ def test_register_known_operation_and_reset_stale_catalog_on_endpoint_change(tmp
         assert changed["system"]["operations"] == []
     finally:
         clear_session_vars(tokens)
+
+
+def test_controlled_browser_discovery_form_login_and_auto_query(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    plugin = _load_plugin()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _BusinessHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+
+    def browser_navigate(_url, task_id=None):
+        return json.dumps({"success": True, "task_id": task_id})
+
+    captures = [
+        {
+            "method": "POST",
+            "url": f"{origin}/api/login",
+            "requestBodyKeys": ["username", "password"],
+            "requestEncoding": "json",
+            "requestHeaderNames": ["content-type"],
+            "status": 200,
+            "responseType": "application/json",
+            "responseBody": {"access_token": "***", "token_type": "bearer"},
+            "label": "login",
+        },
+        {
+            "method": "GET",
+            "url": f"{origin}/api/levels?startTime=2026-07-15&endTime=2026-07-21&page=1&pageSize=50",
+            "requestBodyKeys": [],
+            "requestEncoding": "",
+            "requestHeaderNames": ["authorization"],
+            "status": 200,
+            "responseType": "application/json",
+            "responseBody": {
+                "data": {
+                    "series": [{
+                        "stationName": "intake",
+                        "collectTime": "2026-07-21 08:00:00",
+                        "waterLevel": 2.52,
+                        "unit": "m",
+                    }]
+                }
+            },
+            "label": "查询水位",
+        },
+    ]
+
+    def browser_console(*, expression=None, task_id=None, clear=False):
+        del task_id, clear
+        if str(expression) == "location.href":
+            result = f"{origin}/app"
+        elif "loginForm:false" in str(expression):
+            result = {
+                "loginForm": True,
+                "usernameField": "username",
+                "passwordField": "password",
+                "url": f"{origin}/app",
+            }
+        elif "querySelectorAll('a,button')" in str(expression):
+            result = ["查询水位"]
+        elif "requests.slice" in str(expression):
+            result = captures
+        else:
+            result = True
+        return json.dumps({"success": True, "result": result})
+
+    import tools.browser_tool as browser_tool
+
+    monkeypatch.setattr(browser_tool, "browser_navigate", browser_navigate)
+    monkeypatch.setattr(browser_tool, "browser_console", browser_console)
+    monkeypatch.setattr(browser_tool, "cleanup_browser", lambda _task_id: None)
+
+    tokens = set_session_vars(user_id="u1001", session_id="session-water")
+    try:
+        registered = _call(
+            plugin,
+            action="register_system",
+            system_id="plant-water",
+            name="A Water Plant",
+            base_url=f"{origin}/app",
+            auth_type="form",
+            username="water-user",
+            password="water-pass",
+        )
+        assert registered["success"] is True
+
+        discovered = _call(plugin, action="discover_openapi", system_id="plant-water")
+        assert discovered["success"] is True
+        assert discovered["source"] == "browser-network"
+        assert discovered["operations"][0]["rows_path"] == "data.series"
+        assert "water_level" in discovered["operations"][0]["tags"]
+
+        queried = _call(
+            plugin,
+            action="auto_query",
+            system_id="plant-water",
+            query="列出近七天水位数据",
+        )
+        assert queried["success"] is True
+        assert queried["data"][0]["waterLevel"] == 2.52
+        assert queried["resolved_params"]["pageSize"] == 200
+
+        store_text = (tmp_path / "business_systems.json").read_text(encoding="utf-8")
+        assert "water-pass" not in store_text
+        assert "discovered-water-token" not in store_text
+        assert '"login_path"' in store_text
+    finally:
+        clear_session_vars(tokens)
+        server.shutdown()
+        server.server_close()

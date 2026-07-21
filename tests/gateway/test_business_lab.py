@@ -108,6 +108,41 @@ def test_lab_assets_api_key_and_fault_control():
     assert "Authorization" not in serialized_logs
 
 
+def test_lab_water_form_login_and_date_range_query():
+    lab = BusinessLab()
+    login = asyncio.run(lab.handle(
+        _Request(
+            "water/login",
+            method="POST",
+            body={"username": "water_reader", "password": "LabWater-2026!"},
+        ),
+        _allow_admin,
+    ))
+    token = _json(login)["access_token"]
+    levels = asyncio.run(lab.handle(
+        _Request(
+            "water/levels",
+            headers={"Authorization": f"Bearer {token}"},
+            query={"startTime": "2026-07-15", "endTime": "2026-07-21", "pageSize": "50"},
+        ),
+        _allow_admin,
+    ))
+
+    assert login.status == 200
+    assert levels.status == 200
+    assert len(_json(levels)["data"]["series"]) == 7
+    assert _json(levels)["data"]["series"][0]["waterLevel"] == 2.31
+
+
+def test_lab_water_control_summary_uses_nginx_spa_origin():
+    lab = BusinessLab()
+    summary = asyncio.run(lab.handle(_Request("control/summary"), _allow_admin))
+
+    water = next(item for item in _json(summary)["systems"] if item["id"] == "lab-water")
+    assert water["page"] == "/lab/water"
+    assert water["agentBaseUrl"] == "http://127.0.0.1/lab/water"
+
+
 def test_lab_control_requires_admin():
     lab = BusinessLab()
     unauthorized = web.json_response({"error": "admin required"}, status=401)

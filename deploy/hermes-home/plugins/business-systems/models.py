@@ -36,9 +36,17 @@ class OperationParameter:
     name: str
     location: str = "query"
     required: bool = False
+    description: str = ""
+    value_format: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"name": self.name, "in": self.location, "required": self.required}
+        return {
+            "name": self.name,
+            "in": self.location,
+            "required": self.required,
+            "description": self.description,
+            "format": self.value_format,
+        }
 
     @classmethod
     def from_dict(cls, raw: Any) -> "OperationParameter":
@@ -47,7 +55,13 @@ class OperationParameter:
         location = str(value.get("in") or value.get("location") or "query").strip()
         if not name or location not in {"path", "query"}:
             raise ValueError("invalid operation parameter")
-        return cls(name=name[:80], location=location, required=bool(value.get("required")))
+        return cls(
+            name=name[:80],
+            location=location,
+            required=bool(value.get("required")),
+            description=str(value.get("description") or "")[:240],
+            value_format=str(value.get("format") or "")[:64],
+        )
 
 
 @dataclass(frozen=True)
@@ -58,6 +72,10 @@ class OperationDefinition:
     summary: str = ""
     parameters: tuple[OperationParameter, ...] = ()
     rows_path: str = ""
+    source: str = "manual"
+    response_fields: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+    confidence: float = 1.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -67,6 +85,10 @@ class OperationDefinition:
             "summary": self.summary,
             "parameters": [item.to_dict() for item in self.parameters],
             "rows_path": self.rows_path,
+            "source": self.source,
+            "response_fields": list(self.response_fields),
+            "tags": list(self.tags),
+            "confidence": round(float(self.confidence), 3),
         }
 
     @classmethod
@@ -83,6 +105,10 @@ class OperationDefinition:
                 parameters.append(OperationParameter.from_dict(item))
             except ValueError:
                 continue
+        try:
+            confidence = max(0.0, min(1.0, float(value.get("confidence", 1.0))))
+        except (TypeError, ValueError):
+            confidence = 1.0
         return cls(
             id=operation_id[:96],
             method="GET",
@@ -90,6 +116,16 @@ class OperationDefinition:
             summary=str(value.get("summary") or operation_id)[:240],
             parameters=tuple(parameters[:40]),
             rows_path=str(value.get("rows_path") or "").strip()[:240],
+            source=str(value.get("source") or "manual")[:64],
+            response_fields=tuple(
+                str(item)[:128] for item in (value.get("response_fields") or [])[:100]
+                if str(item).strip()
+            ),
+            tags=tuple(
+                str(item)[:64] for item in (value.get("tags") or [])[:40]
+                if str(item).strip()
+            ),
+            confidence=confidence,
         )
 
 
@@ -217,7 +253,7 @@ class SystemProfile:
 
     def to_storage_dict(self) -> Dict[str, Any]:
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "id": self.id,
             "name": self.name,
             "connector_type": self.connector_type,
@@ -294,6 +330,7 @@ class SystemProfile:
 class DiscoveryResult:
     source: str
     catalog: OperationCatalog
+    connector_config: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -301,3 +338,5 @@ class ConnectorCallResult:
     data: Any
     count: int | None
     truncated: bool = False
+    rows_path: str = ""
+    fields: tuple[str, ...] = ()

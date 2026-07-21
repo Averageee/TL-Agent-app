@@ -1,5 +1,35 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-21：前台同名会话切换修复（✅ 已部署）
+
+- 根因是前台使用任务标题作为选中标识和当前会话查找条件；标题相同会同时高亮，并始终读取第一条。
+- 当前会话改用 `conversation.sessionId` 稳定标识，统一覆盖列表 key、单选高亮、正文切换、继续追问、停止、重命名和删除；无 sessionId 的旧任务使用页面内稳定 ID，不改服务端数据结构或接口。
+- 唯一一次前端构建通过（617 模块，`index-NA1obKKi.js` / `index--h5XN1PM.css`）；最终构建产物浏览器验收确认两个同名会话往返切换时始终只有一条高亮，正文各自独立。
+- 前端源码和资源已按哈希资源优先、`index.html` 最后发布；gateway 未重启，nginx 未修改或 reload，未产生非 Git backup。最终 gateway/nginx active，内部首页、健康接口、未登录鉴权及新资源状态/MIME 正常；公网 `443` 从当前验收网络仍超时。
+
+## 2026-07-21：业务系统受控自动发现（✅ 已部署）
+
+- 用户在前台“业务系统”页首次录入地址和凭据后，可直接要求 Agent 查询近七天水位等数据；`auto_query` 会受控发现同源只读接口、完成语义选择、时间与分页参数解析、数组路径识别和表格数据返回。
+- 复用唯一的 `business_system`、`RestJsonConnector`、目录、凭据池、Excel 和 `BusinessLab`；旧低层入口调用同一实现并从模型 Schema 隐藏，没有新增平行连接器、目录或模拟服务。
+- OpenAPI 失败后复用 Hermes `agent-browser` 捕获真实 Fetch/XHR 证据，限制同源、只读语义页面和最多 12 个动作；不扫端口、子域名或路径字典，不记录凭据、Token、Cookie 或敏感响应值。
+- 实验场新增无 OpenAPI 的 `/lab/water`；生产快速专项测试 `33/33 passed`，真实 Chromium integration 测试 `1/1 passed`。修复“连接并发现”依赖浏览器原生表单提交而可能静默无响应的问题：改为显式点击处理、前端 URL/认证校验、即时保存/发现进度，并确保发现失败提示不被列表刷新清除；构建产物交互测试覆盖保存成功、列表立即新增及发现失败提示持久显示。
+- 固定 `agent-browser 0.26.0` 和 Chrome for Testing `151.0.7922.34` 已作为可重建运行依赖安装；未修改 `.env`、`config.yaml`、systemd 或 nginx，未产生非 Git backup。
+- 前后端源码、运行时插件和前端哈希资源已同步生产，`hermes-gateway` 仅重启一次且新进程 PID `2746339`、`Result=success`、`NRestarts=0`；nginx 未 reload。服务器内部虚拟主机首页、健康接口、未登录鉴权、新页面及新资源状态/MIME 正常；公网 `https://ai.tsingluo.cn` 在当前验收网络 TCP 阶段超时，未擅自修改既有 nginx `8888` 监听和外层 `443` 映射。
+- 按钮修复后的前端资源为 `index-eUdaCqfc.js` / `index-DIgMDQa5.css`，仍为 617 个模块；只重新发布前端源码和可重建产物，未重启 gateway、未 reload nginx。测试前按非 Git 数据策略备份业务系统目录、凭据池和 Web 登录库至 `/usr/local/lib/agent-deploy/backups/business-system-create-button-fix-20260721-141403`。
+- 修复实验场水位系统错误的 Agent Base URL：原 `http://127.0.0.1:8642/lab/water` 命中 gateway 404，导致浏览器发现无法观察登录和水位请求；现改为 nginx SPA 入口 `http://127.0.0.1/lab/water`，继续复用现有 `/lab-api/` 反代和唯一 `BusinessLab`。
+- 真实生产 Chromium 进一步发现侧栏“A 水厂液位系统”导航会被水务关键词误判为查询控件并触发页面重载；发现器现排除导航、页头和侧栏控件，现有 integration fixture 加入同名导航回归场景。
+- 修复服务器内 nginx 同源 `/lab-api/` 请求被 gateway CORS 全局列表误拒绝 403：只在实验场路径且代理协议/Host 与 `Origin` 完全一致时放行，跨域和其他 API 仍拒绝。
+- 修复专项测试 `8 passed`，带导航干扰的 Chromium integration `1 passed`；生产真实 SPA 自动发现 1 个水位接口并重放查询返回 7 行。源码和运行时插件已同步，gateway 最终 PID `2786445`、`NRestarts=0` 且无持续错误；nginx 未修改或 reload，本轮未产生非 Git backup。
+- 修复前台“连接并发现”因共享忙碌状态、静默 disabled 和浏览器自动填充未同步而看似无响应：创建与行状态拆分，点击时同步表单值，空字段显示字段级错误，禁用状态具有明确视觉反馈。
+- 行尾拆为“测试连接”和“重新发现”；新增 `/api/business-systems/{system_id}/test` 复用唯一插件和现有只读目录验证地址、凭据与响应路径且不回传业务数据，手工目录不再默认执行自动发现。
+- 生产 `py_compile` 和专项测试通过（`25 passed`），前端唯一一次构建通过（617 模块，`index-BbrnxXtj.js` / `index--h5XN1PM.css`）；最终构建产物浏览器验收覆盖字段错误、手工目录操作可见性和 `/test` 请求，控制台无 warning/error。
+- 错误历史记录 `lab-cache` 已通过现有插件结构化删除；删除前最小备份位于 `/usr/local/lib/agent-deploy/backups/business-system-connection-actions-20260721-154418`。前后端源码、运行时插件和前端产物已部署，gateway 本轮只重启一次，nginx 未修改或 reload。
+- 最终 gateway/nginx active；gateway PID `2798834`、`NRestarts=0` 且最近 10 分钟无 error。内部 TLS 首页与 `/health` 为 200、未登录 `/api/auth/me` 为 401，新 JS/CSS 为 200 且 MIME 正确；公网 `443` 从当前验收网络仍为 `000/连接关闭`，未调整外层映射。
+- 新增原子“连接并发现”：网页只发送一次创建请求，后端先在内存中受控发现，成功后才提交 profile、凭据引用和目录；失败返回 422 且不留下空记录或凭据。新旧登记入口共用准备/提交实现，没有重复连接器或平行目录。
+- 生产 `py_compile` 与专项测试通过（`26 passed`，14 warnings）；最终构建 617 个模块，资源为 `index-yUonrv3L.js` / `index--h5XN1PM.css` / `answerChartRuntime-CvBwvmlO.js`。浏览器验收确认失败提示含“未保存记录”、连接数仍为 0，且只有一次创建请求、无额外 `/discover`。
+- 按用户授权直接删除 5 条接口目录为空的仓储历史记录，未创建非 Git backup；正确仓储连接仍可读取 6 条。原子流程前后端源码、运行时插件与资源已部署，gateway 本轮只重启一次，nginx 未修改或 reload。
+- 最终 gateway/nginx active；gateway PID `2818189`、`Result=success`、`NRestarts=0`，重启后无 error。内部首页与 `/health` 为 200、未登录 `/api/auth/me` 为 401，新 JS/CSS/图表块均为 200 且 MIME 正确；公网 `443` 从当前验收网络超时，未调整既有 nginx 或外层映射。
+
 ## 2026-07-21：业务系统同 ID 覆盖保护（✅ 已部署）
 
 - 已有 `system_id` 的 Base URL、连接器、认证方式或 API Key Header 变化时，`register_system` 默认拒绝，原系统、接口、工作流和凭据均不修改；系统仍支持用不同 ID 登记任意多个连接。

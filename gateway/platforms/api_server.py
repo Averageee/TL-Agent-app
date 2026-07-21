@@ -48,7 +48,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 try:
     from aiohttp import web
@@ -561,6 +561,20 @@ _CORS_HEADERS = {
 }
 
 
+def _is_same_origin_lab_proxy_request(request: "web.Request", origin: str) -> bool:
+    if not request.path.startswith("/lab-api/") or not origin:
+        return False
+    parsed = urlsplit(origin)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+    forwarded_proto = str(request.headers.get("X-Forwarded-Proto") or request.scheme).split(",", 1)[0].strip()
+    forwarded_host = str(request.headers.get("X-Forwarded-Host") or request.headers.get("Host") or "").split(",", 1)[0].strip()
+    if not forwarded_proto or not forwarded_host:
+        return False
+    expected = f"{forwarded_proto.lower()}://{forwarded_host.lower()}"
+    return hmac.compare_digest(origin.rstrip("/").lower(), expected)
+
+
 if AIOHTTP_AVAILABLE:
     @web.middleware
     async def cors_middleware(request, handler):
@@ -569,9 +583,11 @@ if AIOHTTP_AVAILABLE:
         origin = request.headers.get("Origin", "")
         cors_headers = None
         if adapter is not None:
-            if not adapter._origin_allowed(origin):
+            origin_allowed = adapter._origin_allowed(origin)
+            if not origin_allowed and not _is_same_origin_lab_proxy_request(request, origin):
                 return web.Response(status=403)
-            cors_headers = adapter._cors_headers_for_origin(origin)
+            if origin_allowed:
+                cors_headers = adapter._cors_headers_for_origin(origin)
 
         if request.method == "OPTIONS":
             if cors_headers is None:
@@ -6267,6 +6283,131 @@ FETCH FIRST 10001 ROWS ONLY
         }
         return web.FileResponse(path=artifact["path"], headers=headers)
 
+    @staticmethod
+    def _dispatch_business_system(user: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Run the existing plugin handler under the authenticated web-user context."""
+        from gateway.session_context import clear_session_vars, set_session_vars
+        from hermes_cli.plugins import discover_plugins
+        from tools.registry import registry
+
+        tokens = set_session_vars(platform="api_server", user_id=user, session_key=user)
+        try:
+            discover_plugins()
+            raw = registry.dispatch("business_system", args)
+            loaded = json.loads(raw)
+            return loaded if isinstance(loaded, dict) else {
+                "success": False,
+                "error": "business system plugin returned an invalid response",
+            }
+        finally:
+            clear_session_vars(tokens)
+
+    async def _business_system_request_user(
+        self,
+        request: "web.Request",
+    ) -> tuple[Optional[str], Optional["web.Response"]]:
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return None, auth_err
+        return self._current_web_user_id_or_error(request)
+
+    async def _run_business_system_action(
+        self,
+        user: str,
+        args: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._dispatch_business_system, user, args)
+
+    async def _handle_list_business_systems(self, request: "web.Request") -> "web.Response":
+        user, error = await self._business_system_request_user(request)
+        if error is not None:
+            return error
+        result = await self._run_business_system_action(user, {"action": "list_systems"})
+        status = 200 if result.get("success") else 400
+        return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
+
+    async def _handle_create_business_system(self, request: "web.Request") -> "web.Response":
+        user, error = await self._business_system_request_user(request)
+        if error is not None:
+            return error
+        body, error = await self._read_json_body(request)
+        if error is not None:
+            return error
+        allowed = {
+            "system_id", "name", "connector_type", "base_url", "auth_type",
+            "username", "password", "token", "api_key", "api_key_header",
+            "verify_tls", "timeout_seconds", "replace_existing",
+        }
+        args = {key: value for key, value in body.items() if key in allowed}
+        args["action"] = "register_and_discover"
+        result = await self._run_business_system_action(user, args)
+        status = 201 if result.get("success") else 422
+        logger.info(
+            "[api_server] atomic business system connection user=%s system=%s success=%s",
+            user,
+            str(args.get("system_id") or "")[:64],
+            bool(result.get("success")),
+        )
+        return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
+
+    async def _handle_discover_business_system(self, request: "web.Request") -> "web.Response":
+        user, error = await self._business_system_request_user(request)
+        if error is not None:
+            return error
+        system_id = str(request.match_info.get("system_id") or "").strip()
+        body, error = await self._read_json_body(request)
+        if error is not None:
+            return error
+        result = await self._run_business_system_action(user, {
+            "action": "discover_openapi",
+            "system_id": system_id,
+            "openapi_path": str(body.get("openapi_path") or "").strip(),
+        })
+        status = 200 if result.get("success") else 422
+        logger.info(
+            "[api_server] business system discovery user=%s system=%s success=%s",
+            user,
+            system_id[:64],
+            bool(result.get("success")),
+        )
+        return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
+
+    async def _handle_test_business_system(self, request: "web.Request") -> "web.Response":
+        user, error = await self._business_system_request_user(request)
+        if error is not None:
+            return error
+        system_id = str(request.match_info.get("system_id") or "").strip()
+        result = await self._run_business_system_action(user, {
+            "action": "test_connection",
+            "system_id": system_id,
+        })
+        status = 200 if result.get("success") else 422
+        logger.info(
+            "[api_server] business system connection test user=%s system=%s success=%s",
+            user,
+            system_id[:64],
+            bool(result.get("success")),
+        )
+        return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
+
+    async def _handle_delete_business_system(self, request: "web.Request") -> "web.Response":
+        user, error = await self._business_system_request_user(request)
+        if error is not None:
+            return error
+        system_id = str(request.match_info.get("system_id") or "").strip()
+        result = await self._run_business_system_action(user, {
+            "action": "delete_system",
+            "system_id": system_id,
+        })
+        status = 200 if result.get("success") else 404
+        logger.info(
+            "[api_server] business system delete user=%s system=%s success=%s",
+            user,
+            system_id[:64],
+            bool(result.get("success")),
+        )
+        return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
+
     async def _handle_business_lab(self, request: "web.Request") -> "web.Response":
         """Serve fixed fake systems used for connector acceptance testing."""
         from gateway.business_lab import get_business_lab
@@ -9981,6 +10122,20 @@ FETCH FIRST 10001 ROWS ONLY
             self._app.router.add_get(
                 "/api/business-artifacts/{artifact_id}/download",
                 self._handle_business_artifact_download,
+            )
+            self._app.router.add_get("/api/business-systems", self._handle_list_business_systems)
+            self._app.router.add_post("/api/business-systems", self._handle_create_business_system)
+            self._app.router.add_post(
+                "/api/business-systems/{system_id}/discover",
+                self._handle_discover_business_system,
+            )
+            self._app.router.add_post(
+                "/api/business-systems/{system_id}/test",
+                self._handle_test_business_system,
+            )
+            self._app.router.add_delete(
+                "/api/business-systems/{system_id}",
+                self._handle_delete_business_system,
             )
             self._app.router.add_route("*", "/lab-api/{tail:.*}", self._handle_business_lab)
             self._app.router.add_post("/api/attachment-uploads", self._handle_init_attachment_upload)

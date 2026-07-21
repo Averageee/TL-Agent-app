@@ -19,6 +19,9 @@ _INVENTORY_USER = "inventory_reader"
 _INVENTORY_PASSWORD = "LabInventory-2026!"
 _INVENTORY_TOKEN = "lab-inventory-token-2026"
 _ASSETS_API_KEY = "lab-assets-key-2026"
+_WATER_USER = "water_reader"
+_WATER_PASSWORD = "LabWater-2026!"
+_WATER_TOKEN = "lab-water-token-2026"
 _FAULT_MODES = {"healthy", "slow", "unauthorized", "server_error"}
 
 _CRM_CUSTOMERS = [
@@ -48,6 +51,16 @@ _ASSET_DEVICES = [
     {"assetCode": "A-006", "assetName": "除尘风机", "siteName": "西区园区", "lifecycleState": "idle", "utilizationRate": 14.6},
 ]
 
+_WATER_LEVELS = [
+    {"stationName": "进水泵房", "collectTime": "2026-07-15 08:00:00", "waterLevel": 2.31, "unit": "m"},
+    {"stationName": "进水泵房", "collectTime": "2026-07-16 08:00:00", "waterLevel": 2.42, "unit": "m"},
+    {"stationName": "进水泵房", "collectTime": "2026-07-17 08:00:00", "waterLevel": 2.38, "unit": "m"},
+    {"stationName": "进水泵房", "collectTime": "2026-07-18 08:00:00", "waterLevel": 2.55, "unit": "m"},
+    {"stationName": "进水泵房", "collectTime": "2026-07-19 08:00:00", "waterLevel": 2.61, "unit": "m"},
+    {"stationName": "进水泵房", "collectTime": "2026-07-20 08:00:00", "waterLevel": 2.47, "unit": "m"},
+    {"stationName": "进水泵房", "collectTime": "2026-07-21 08:00:00", "waterLevel": 2.52, "unit": "m"},
+]
+
 
 def _page(items: list[Dict[str, Any]], page: int, page_size: int) -> tuple[list[Dict[str, Any]], int]:
     safe_page = max(1, page)
@@ -62,7 +75,9 @@ class BusinessLab:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._logs: deque[Dict[str, Any]] = deque(maxlen=200)
-        self._faults = {"crm": "healthy", "inventory": "healthy", "assets": "healthy"}
+        self._faults = {
+            "crm": "healthy", "inventory": "healthy", "assets": "healthy", "water": "healthy",
+        }
 
     def _record(self, system: str, operation: str, status: int, auth_type: str) -> None:
         with self._lock:
@@ -108,6 +123,11 @@ class BusinessLab:
     @staticmethod
     def _api_key_ok(request: web.Request) -> bool:
         return hmac.compare_digest(str(request.headers.get("X-Lab-API-Key") or ""), _ASSETS_API_KEY)
+
+    @staticmethod
+    def _water_bearer_ok(request: web.Request) -> bool:
+        raw = str(request.headers.get("Authorization") or "")
+        return hmac.compare_digest(raw, f"Bearer {_WATER_TOKEN}")
 
     async def _crm(self, request: web.Request, operation: str) -> web.Response:
         fault = await self._fault_response("crm", operation, "basic")
@@ -197,6 +217,43 @@ class BusinessLab:
             return web.json_response({"result": {"devices": selected}, "meta": {"pageNo": page, "pageLimit": page_size, "recordTotal": total}})
         return web.json_response({"error": "not found"}, status=404)
 
+    async def _water(self, request: web.Request, operation: str) -> web.Response:
+        if operation == "login" and request.method == "POST":
+            try:
+                body = await request.json()
+            except (ValueError, TypeError):
+                body = {}
+            valid = hmac.compare_digest(str(body.get("username") or ""), _WATER_USER)
+            valid = valid and hmac.compare_digest(str(body.get("password") or ""), _WATER_PASSWORD)
+            status = 200 if valid else 401
+            self._record("water", operation, status, "form-to-bearer")
+            if not valid:
+                return web.json_response({"error": "invalid water-system login"}, status=401)
+            return web.json_response({"access_token": _WATER_TOKEN, "token_type": "bearer"})
+        fault = await self._fault_response("water", operation, "bearer")
+        if fault is not None:
+            return fault
+        if not self._water_bearer_ok(request):
+            self._record("water", operation, 401, "bearer")
+            return web.json_response({"error": "invalid water-system token"}, status=401)
+        if operation == "levels":
+            start_time = str(request.query.get("startTime") or "")[:10]
+            end_time = str(request.query.get("endTime") or "")[:10]
+            rows = [
+                item for item in _WATER_LEVELS
+                if (not start_time or item["collectTime"][:10] >= start_time)
+                and (not end_time or item["collectTime"][:10] <= end_time)
+            ]
+            page = int(request.query.get("page") or 1)
+            page_size = int(request.query.get("pageSize") or 50)
+            selected, total = _page(rows, page, page_size)
+            self._record("water", operation, 200, "bearer")
+            return web.json_response({
+                "data": {"series": selected},
+                "paging": {"page": page, "pageSize": page_size, "total": total},
+            })
+        return web.json_response({"error": "not found"}, status=404)
+
     def _control_summary(self) -> Dict[str, Any]:
         with self._lock:
             faults = dict(self._faults)
@@ -243,6 +300,18 @@ class BusinessLab:
                     "rowsPath": "result.devices",
                     "faultMode": faults["assets"],
                 },
+                {
+                    "id": "lab-water",
+                    "name": "A 水厂液位监测系统",
+                    "page": "/lab/water",
+                    "agentBaseUrl": "http://127.0.0.1/lab/water",
+                    "authType": "form",
+                    "username": _WATER_USER,
+                    "password": _WATER_PASSWORD,
+                    "operation": "auto-water-levels",
+                    "rowsPath": "data.series",
+                    "faultMode": faults["water"],
+                },
             ],
             "requestLogCount": log_count,
         }
@@ -265,7 +334,9 @@ class BusinessLab:
         if operation == "reset" and request.method == "POST":
             with self._lock:
                 self._logs.clear()
-                self._faults = {"crm": "healthy", "inventory": "healthy", "assets": "healthy"}
+                self._faults = {
+                    "crm": "healthy", "inventory": "healthy", "assets": "healthy", "water": "healthy",
+                }
             return web.json_response({"reset": True})
         if operation == "fault" and request.method == "POST":
             try:
@@ -298,6 +369,8 @@ class BusinessLab:
                 return await self._inventory(request, operation)
             if system == "assets" and request.method == "GET":
                 return await self._assets(request, operation)
+            if system == "water" and request.method in {"GET", "POST"}:
+                return await self._water(request, operation)
             if system == "control":
                 return await self._control(request, operation, require_admin)
         except (TypeError, ValueError):
