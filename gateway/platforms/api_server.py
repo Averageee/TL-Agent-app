@@ -6242,6 +6242,37 @@ FETCH FIRST 10001 ROWS ONLY
         }
         return web.FileResponse(path=document["path"], headers=headers)
 
+    async def _handle_business_artifact_download(self, request: "web.Request") -> "web.Response":
+        """GET /api/business-artifacts/{artifact_id}/download - download an owned Run artifact."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        user, user_err = self._current_web_user_id_or_error(request)
+        if user_err is not None:
+            return user_err
+        artifact_id = str(request.match_info.get("artifact_id") or "").strip()
+        from gateway.business_artifacts import get_artifact
+
+        loop = asyncio.get_running_loop()
+        artifact = await loop.run_in_executor(None, lambda: get_artifact(user, artifact_id))
+        if artifact is None:
+            return web.json_response(_openai_error("文件不存在", code="not_found"), status=404)
+        headers = {
+            "Content-Type": str(artifact["mime"]),
+            "Content-Disposition": (
+                f"attachment; filename*=UTF-8''{quote(str(artifact['filename']), safe='')}"
+            ),
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        }
+        return web.FileResponse(path=artifact["path"], headers=headers)
+
+    async def _handle_business_lab(self, request: "web.Request") -> "web.Response":
+        """Serve fixed fake systems used for connector acceptance testing."""
+        from gateway.business_lab import get_business_lab
+
+        return await get_business_lab().handle(request, self._require_admin)
+
     async def _handle_kb_delete_document(self, request: "web.Request") -> "web.Response":
         """DELETE /api/kb/{kb}/documents/{doc_id} — 删一篇文档及其块(仅管理员)。"""
         auth_err = self._check_auth(request)
@@ -9947,6 +9978,11 @@ FETCH FIRST 10001 ROWS ONLY
             self._app.router.add_patch("/api/feedback/{feedback_id}", self._handle_update_web_feedback)
             self._app.router.add_post("/api/attachments/{session_id}", self._handle_upload_attachment)
             self._app.router.add_get("/api/attachments/{session_id}", self._handle_list_attachments)
+            self._app.router.add_get(
+                "/api/business-artifacts/{artifact_id}/download",
+                self._handle_business_artifact_download,
+            )
+            self._app.router.add_route("*", "/lab-api/{tail:.*}", self._handle_business_lab)
             self._app.router.add_post("/api/attachment-uploads", self._handle_init_attachment_upload)
             self._app.router.add_get("/api/attachment-uploads/{session_id}/{upload_id}", self._handle_attachment_upload_status)
             self._app.router.add_put("/api/attachment-uploads/{session_id}/{upload_id}/chunks/{index}", self._handle_upload_attachment_chunk)

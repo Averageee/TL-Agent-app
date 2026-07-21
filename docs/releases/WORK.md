@@ -1,5 +1,61 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-21：业务系统同 ID 覆盖保护（✅ 已部署）
+
+- 已有 `system_id` 的 Base URL、连接器、认证方式或 API Key Header 变化时，`register_system` 默认拒绝，原系统、接口、工作流和凭据均不修改；系统仍支持用不同 ID 登记任意多个连接。
+- 只有用户明确同意并传入 `replace_existing=true` 才允许替换连接身份；明确覆盖后清空旧操作目录和工作流，工具说明要求模型遇到冲突时不得自行重试覆盖。
+- 专项测试共 `15 passed`，`py_compile` 通过；生产重放错误的 `lab-crm` 库存登记已被拒绝。
+- 已再次恢复 `lab-crm/listCustomers` 和 `lab-inventory/listInventory`，两个系统分别查询 6 条；已同步源码和运行时插件、重启 gateway，未修改前端/nginx。
+- 用户目录与凭据最小备份位于 `/usr/local/lib/agent-deploy/backups/business-system-id-replace-guard-20260721-090204`，目录 `0700`、文件 `0600`。
+
+## 2026-07-21：业务系统登记旧接口污染修复（✅ 已部署）
+
+- 修复模型把库存地址错误登记到已有 `lab-crm` 后，`register_system` 继续保留 CRM `listCustomers` 操作的问题；同一 ID 的 Base URL 或连接器变化时现会清空旧操作和工作流。
+- `register_system` 现可同时保存用户已经提供的 `operation_id / path / parameter_names / rows_path`；工具说明明确已知 GET 路径时直接手工登记，不再重复尝试 OpenAPI。
+- 新增回归测试后，业务系统插件、实验场和 Excel 产物专项测试共 `15 passed`，`py_compile` 通过。
+- 已恢复 `u1001` 的 `lab-crm` 并新建独立 `lab-inventory`，两个系统分别查询 6 条；已同步源码和运行时插件、重启 gateway，未修改前端/nginx。
+- 用户目录与凭据最小备份位于 `/usr/local/lib/agent-deploy/backups/business-system-inventory-registration-20260721-084614`，目录 `0700`、文件 `0600`。
+
+## 2026-07-20：异构业务系统实验场第一批（✅ 已部署）
+
+- 已完成用户确认的第一批五项，不再只停留在连接器架构：通用数据模型和连接器接口、异构实验场控制台、前三个 REST 模拟系统、`business_system` 端到端查询、多系统合并与 Excel 下载。
+- gateway 新增只含假账号和假数据的 `/lab-api/`：CRM 模拟 Basic + OpenAPI + 分页，仓储模拟表单登录换 Bearer + 无文档 REST，资产模拟自定义 API Key Header + 不同分页结构；控制端支持目录、重置、故障注入和脱敏日志，并要求管理员登录。
+- 前端新增 `/lab/control`、`/lab/crm`、`/lab/inventory`、`/lab/assets` 四个独立实验场页面；生产资源为 `index-BWaX35Ov.js` / `index-Bt7WneH1.css`，唯一一次构建通过，共 617 个模块。
+- 后端 `py_compile` 和专项测试 `14/14` 通过；生产端到端验证三个系统分别读取 6 行，跨系统归一化合并与 Excel 导出成功，临时凭据和产物已自动删除。
+- 已同步前后端源码、运行时插件和前端产物，已重启 gateway；nginx 增加 `/lab-api/` 透传并完成配置校验和 reload。非 Git 配置备份位于 `/usr/local/lib/agent-deploy/backups/business-lab-first-batch-20260720-165947/tl-agent-locations.conf`。
+
+## 2026-07-20：异构业务连接器架构阶段一（✅ 已部署）
+
+- 新增 `SystemProfile / CredentialRef / OperationCatalog / WorkflowRecipe` 四类无密数据契约；新 profile 使用 `schema_version: 1`，旧版目录保持可读并只在用户下一次保存时迁移。
+- 新增 `BusinessConnector` 统一接口和连接器注册表；现有 OpenAPI、手工 GET、Basic/Bearer/API Key、查询、字段路径和脱敏全部迁入首个 `rest_json` 连接器，不再堆在工具 action 中。
+- 凭据仍只存 Hermes `auth.json`；运行期 profile 中的 Credential Provider 会按当前网页用户和 system ID 强制归一，防止篡改目录后跨用户引用凭据。
+- URL 在归一前拒绝 `..`，继续保持同源、禁止重定向、2 MB 响应和 200 行结果上限；连接异常不返回请求头或凭据。
+- 阶段二实验场技术规格已确定：一个隔离服务、`/lab/control` 控制台和 CRM/仓储/资产/工单/分析/ERP/报表/台账八个逻辑系统。
+- 本地语法/差异/安全模式检查和生产专项测试 `10/10` 通过；已同步运行时插件并重启 gateway，未修改前端/nginx/非 Git 配置，未产生 backup。
+
+## 2026-07-20：业务系统工具 Schema 修复（✅ 已部署）
+
+- 修复 `business_system` 插件把完整 OpenAI function 结构交给会自动包装的 Hermes 注册器，导致模型只看到空 Schema、反复猜 action 并返回 `unsupported action` 的问题。
+- 工具现在向模型暴露完整 `register_system / discover_openapi / save_operation / call_operation / export_xlsx` 参数；新增注册契约测试防止回归。
+- OpenAPI 失败边界已明确：只能向用户索要接口文档或已知 GET 路径，不得改用 terminal、browser、web_extract 或猜测路径扫描目标系统。
+- 测试所用 `https://117.68.66.101:8888/admin/` 是 TL-Agent SPA 后台页面，不是 JSON REST API，也不使用 HTTP Basic，不能作为水厂系统 OpenAPI 测试地址。
+- 本地语法/差异检查和生产专项测试 `7/7` 通过；已同步运行时插件并重启 gateway，未修改前端/nginx/非 Git 配置，未产生 backup。
+
+## 2026-07-17：业务系统自学习初版（✅ 已部署）
+
+- 新增用户级 `business-systems` 插件，统一接入接口结构不同的 REST 系统；支持无认证、Basic、Bearer、API Key，OpenAPI GET 自动发现及无文档 GET 手工登记。
+- 凭据进入 Hermes `auth.json` 凭据池，系统目录与操作定义不含密钥；连接、查询结果和 Excel 下载均按网页用户隔离。
+- 新增只读调用保护、同源限制、响应大小/行数上限、敏感字段脱敏及 Excel 公式注入防护；生成结果可通过登录态链接下载。
+- 成功工作流继续复用既有 `skill_manage` 审批生成 Skill，Skill 只引用 `system_id` 和操作步骤，不保存密码、Token 或 API Key。
+- 生产 `py_compile` 和专项测试 `6/6` 通过；Hermes 已识别并启用插件，已重启 gateway，未 reload nginx。`.hermes/config.yaml` 备份位于 `/usr/local/lib/agent-deploy/backups/business-systems-v1-20260717-181129`。
+- 初版暂不支持浏览器录制、表单登录、Cookie 续期、验证码、复杂 SSO 和组织级共享连接。
+
+## 2026-07-17：回答文字图谱显示修复（✅ 已部署）
+
+- 修复回答中的 ASCII/Unicode 树状图继承全局 `pre` 的 500px 最小高度和浅青文字色，导致大面积空白且文字在浅色背景上几乎不可见的问题。
+- `.answer-md pre` 现按内容自适应高度并使用主题正文色；保留等宽排版与横向滚动，实时回答、历史会话和自动化结果同时生效。
+- 前端唯一一次构建通过，共 614 个模块；生产资源为 `index-BR2AXYAi.js` / `index-qxQ48XPL.css`，未重启 gateway、未 reload nginx、未产生非 Git backup。
+
 ## 2026-07-17：前后台登录态双 Cookie 隔离（✅ 已部署）
 
 - 修复前台 `/` 与后台 `/admin` 共用 `hermes_session` 导致后台登录覆盖前台身份、新会话被保存到管理员账号的问题。
@@ -943,6 +999,7 @@ WorkBuddy 式「专家」= **配置模板**（非常驻 Agent，运行时按配�
 | `POST /api/jobs/{id}/run-now` | 流式（返回 run_id，事件经 `/v1/runs/{id}/events`），会话级 yolo 放行 |
 | `GET/PUT /api/catalog` | 全局管理目录（全员读 / 管理员写）：`experts / teams / knowledgeBases / skillCategories` |
 | `GET/PUT /api/my-skills` | 按工号 opt-in「已安装」技能集合 |
+| `GET /api/business-artifacts/{artifact_id}/download` | 当前登录用户下载业务系统工具生成的用户隔离 Excel 产物 |
 | `GET/PUT /api/user-preferences` | 按工号读取/保存用户端语言（`zh-CN / en-US`） |
 | `POST /api/feedback`、`GET /api/feedback` | 用户提交反馈 / 管理员读取反馈；服务器持久化，正文不进日志 |
 | `GET/POST/PUT/DELETE /api/skills` | 网页建文本 SOP 技能（管理员；PUT 含改分类移目录） |

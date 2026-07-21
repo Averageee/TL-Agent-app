@@ -1,0 +1,7 @@
+name: business-systems
+version: 0.1.0
+description: "Register heterogeneous REST systems, discover read-only operations, query data, and export Excel files."
+author: TL-Agent
+kind: standalone
+provides_tools:
+  - business_system
