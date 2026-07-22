@@ -167,13 +167,17 @@ class OperationCatalog:
 class WorkflowStep:
     system_id: str
     operation_id: str
-    parameter_bindings: Dict[str, str] = field(default_factory=dict)
+    system_name: str = ""
+    query: str = ""
+    parameter_bindings: Dict[str, Any] = field(default_factory=dict)
     field_mapping: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "system_id": self.system_id,
             "operation_id": self.operation_id,
+            "system_name": self.system_name,
+            "query": self.query,
             "parameter_bindings": dict(self.parameter_bindings),
             "field_mapping": dict(self.field_mapping),
         }
@@ -190,7 +194,9 @@ class WorkflowStep:
         return cls(
             system_id=system_id[:64],
             operation_id=operation_id[:96],
-            parameter_bindings={str(k): str(v) for k, v in bindings.items()} if isinstance(bindings, dict) else {},
+            system_name=str(value.get("system_name") or "")[:100],
+            query=str(value.get("query") or "")[:500],
+            parameter_bindings={str(k): v for k, v in bindings.items()} if isinstance(bindings, dict) else {},
             field_mapping={str(k): str(v) for k, v in mapping.items()} if isinstance(mapping, dict) else {},
         )
 
@@ -199,17 +205,29 @@ class WorkflowStep:
 class WorkflowRecipe:
     id: str
     name: str
+    skill_name: str = ""
+    description: str = ""
     steps: tuple[WorkflowStep, ...] = ()
+    inputs: tuple[Dict[str, Any], ...] = ()
     output_format: str = "xlsx"
     columns: tuple[Dict[str, str], ...] = ()
+    fingerprint: str = ""
+    created_at: str = ""
+    updated_at: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,
             "name": self.name,
+            "skill_name": self.skill_name,
+            "description": self.description,
             "steps": [item.to_dict() for item in self.steps],
+            "inputs": [dict(item) for item in self.inputs],
             "output_format": self.output_format,
             "columns": [dict(item) for item in self.columns],
+            "fingerprint": self.fingerprint,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
         }
 
     @classmethod
@@ -229,12 +247,36 @@ class WorkflowRecipe:
         for item in value.get("columns") or []:
             if isinstance(item, dict) and item.get("key") and item.get("label"):
                 columns.append({"key": str(item["key"])[:128], "label": str(item["label"])[:128]})
+        inputs = []
+        for item in value.get("inputs") or []:
+            if not isinstance(item, dict):
+                continue
+            input_name = str(item.get("name") or "").strip()
+            input_type = str(item.get("type") or "").strip()
+            if not input_name or input_type not in {"integer", "string", "boolean", "enum"}:
+                continue
+            normalized = {
+                "name": input_name[:64],
+                "label": str(item.get("label") or input_name)[:100],
+                "type": input_type,
+                "required": item.get("required") is True,
+            }
+            for key in ("default", "minimum", "maximum", "options"):
+                if key in item:
+                    normalized[key] = item[key]
+            inputs.append(normalized)
         return cls(
             id=recipe_id[:96],
             name=name[:120],
+            skill_name=str(value.get("skill_name") or f"business-workflow-{recipe_id}")[:96],
+            description=str(value.get("description") or "")[:500],
             steps=tuple(steps[:100]),
+            inputs=tuple(inputs[:40]),
             output_format=str(value.get("output_format") or "xlsx")[:32],
             columns=tuple(columns[:100]),
+            fingerprint=str(value.get("fingerprint") or "")[:128],
+            created_at=str(value.get("created_at") or "")[:64],
+            updated_at=str(value.get("updated_at") or "")[:64],
         )
 
 

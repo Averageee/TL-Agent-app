@@ -35,9 +35,11 @@ from .models import (
 
 logger = logging.getLogger("plugins.business-systems")
 _STORE_LOCK = threading.Lock()
+_WORKFLOW_STORE_LOCK = threading.Lock()
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _OPERATION_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
 _HEADER_RE = re.compile(r"^[A-Za-z0-9-]{1,80}$")
+_WORKFLOW_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
 
 
 def _current_user() -> str:
@@ -118,6 +120,63 @@ def _save_user_profiles(user: str, profiles: Dict[str, SystemProfile]) -> None:
         store = _read_store()
         store[user] = {system_id: profile.to_storage_dict() for system_id, profile in profiles.items()}
         _write_store(store)
+
+
+def _workflow_store_path() -> Path:
+    return get_hermes_home() / "business_workflows.json"
+
+
+def _read_workflow_store() -> Dict[str, Any]:
+    path = _workflow_store_path()
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, json.JSONDecodeError):
+        logger.warning("Could not read business workflow store", exc_info=True)
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _write_workflow_store(store: Dict[str, Any]) -> None:
+    path = _workflow_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(store, ensure_ascii=False), encoding="utf-8")
+    temp.replace(path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _user_workflows(user: str) -> Dict[str, WorkflowRecipe]:
+    store = _read_workflow_store()
+    raw_workflows = store.get(user)
+    if not isinstance(raw_workflows, dict):
+        return {}
+    workflows: Dict[str, WorkflowRecipe] = {}
+    for workflow_id, raw in raw_workflows.items():
+        if not isinstance(raw, dict):
+            continue
+        raw = {**raw, "id": str(raw.get("id") or workflow_id)}
+        if not _WORKFLOW_ID_RE.fullmatch(str(raw["id"])):
+            continue
+        try:
+            workflow = WorkflowRecipe.from_dict(raw)
+        except (TypeError, ValueError):
+            logger.warning("Ignoring invalid business workflow user=%s workflow=%s", user, workflow_id)
+            continue
+        workflows[workflow.id] = workflow
+    return workflows
+
+
+def _save_user_workflows(user: str, workflows: Dict[str, WorkflowRecipe]) -> None:
+    with _WORKFLOW_STORE_LOCK:
+        store = _read_workflow_store()
+        store[user] = {
+            workflow_id: workflow.to_dict()
+            for workflow_id, workflow in workflows.items()
+        }
+        _write_workflow_store(store)
 
 
 def _credential_ref(user: str, system_id: str) -> str:
@@ -396,6 +455,16 @@ def _delete(args: Dict[str, Any], user: str) -> Dict[str, Any]:
     profile = profiles.get(system_id)
     if profile is None:
         raise ValueError("business system not found")
+    referenced_by = [
+        workflow.name
+        for workflow in _user_workflows(user).values()
+        if any(step.system_id == system_id for step in workflow.steps)
+    ]
+    if referenced_by:
+        raise ValueError(
+            "business system is referenced by workflows: "
+            + ", ".join(referenced_by[:10])
+        )
     profiles.pop(system_id)
     _save_user_profiles(user, profiles)
     _delete_credentials(profile)
@@ -569,6 +638,25 @@ def _format_date(value: date, value_format: str, *, end: bool = False) -> Any:
     return value.isoformat()
 
 
+def _parameter_role(parameter: OperationParameter) -> str:
+    name = parameter.name.lower().replace("-", "_")
+    if any(part in name for part in ("start", "begin", "from", "since")):
+        return "date_start"
+    if any(part in name for part in ("end", "until", "finish", "to_date")):
+        return "date_end"
+    if name in {"date", "day", "stat_date"}:
+        return "date_start"
+    if name in {"page", "page_no", "pageno", "current_page"}:
+        return "page"
+    if name in {"page_size", "pagesize", "limit", "size"}:
+        return "page_size"
+    if parameter.location == "path" and any(
+        part in name for part in ("plant", "site", "factory", "system")
+    ):
+        return "system_id"
+    return ""
+
+
 def _query_params(
     profile: SystemProfile,
     operation: OperationDefinition,
@@ -583,22 +671,49 @@ def _query_params(
     for parameter in operation.parameters:
         if parameter.name in params:
             continue
-        name = parameter.name.lower().replace("-", "_")
-        if any(part in name for part in ("start", "begin", "from", "since")):
+        role = _parameter_role(parameter)
+        if role == "date_start":
             params[parameter.name] = _format_date(start, parameter.value_format)
-        elif any(part in name for part in ("end", "until", "finish", "to_date")):
+        elif role == "date_end":
             params[parameter.name] = _format_date(today, parameter.value_format, end=True)
-        elif name in {"date", "day", "stat_date"}:
-            params[parameter.name] = _format_date(start, parameter.value_format)
-        elif name in {"page", "page_no", "pageno", "current_page"}:
+        elif role == "page":
             params[parameter.name] = 1
-        elif name in {"page_size", "pagesize", "limit", "size"}:
+        elif role == "page_size":
             params[parameter.name] = 200
-        elif parameter.location == "path" and any(part in name for part in ("plant", "site", "factory", "system")):
+        elif role == "system_id":
             params[parameter.name] = profile.id
         elif parameter.required:
             raise ValueError(f"discovered operation requires an unresolved parameter: {parameter.name}")
     return params
+
+
+def _workflow_step_candidate(
+    profile: SystemProfile,
+    operation: OperationDefinition,
+    query: str,
+    params: Dict[str, Any],
+) -> Dict[str, Any]:
+    parameters = {item.name: item for item in operation.parameters}
+    bindings: Dict[str, Any] = {}
+    for name, value in params.items():
+        parameter = parameters.get(name)
+        role = _parameter_role(parameter) if parameter is not None else ""
+        if role == "date_start":
+            bindings[name] = "{{date_start}}"
+        elif role == "date_end":
+            bindings[name] = "{{date_end}}"
+        elif role == "system_id":
+            bindings[name] = "{{system_id}}"
+        else:
+            bindings[name] = value
+    return {
+        "system_id": profile.id,
+        "system_name": profile.name,
+        "operation_id": operation.id,
+        "query": query[:500],
+        "parameter_bindings": bindings,
+        "field_mapping": {},
+    }
 
 
 def _auto_query(args: Dict[str, Any], user: str) -> Dict[str, Any]:
@@ -635,8 +750,303 @@ def _auto_query(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         "discovery_refreshed": refreshed,
         "selected_operation": operation.to_dict(),
         "resolved_params": params,
+        "workflow_step": _workflow_step_candidate(profile, operation, query, params),
         "message": "已通过受控发现目录选择只读接口并完成查询。",
     }
+
+
+def _workflow_public(workflow: WorkflowRecipe) -> Dict[str, Any]:
+    systems = []
+    for step in workflow.steps:
+        item = {"id": step.system_id, "name": step.system_name or step.system_id}
+        if item not in systems:
+            systems.append(item)
+    return {
+        "id": workflow.id,
+        "name": workflow.name,
+        "skill_name": workflow.skill_name,
+        "description": workflow.description,
+        "input_schema": [dict(item) for item in workflow.inputs],
+        "output_format": workflow.output_format,
+        "step_count": len(workflow.steps),
+        "systems": systems,
+        "created_at": workflow.created_at,
+        "updated_at": workflow.updated_at,
+    }
+
+
+def _workflow_fingerprint(steps: tuple[WorkflowStep, ...]) -> str:
+    canonical = [{
+        "system_id": step.system_id,
+        "operation_id": step.operation_id,
+        "parameter_bindings": step.parameter_bindings,
+        "field_mapping": step.field_mapping,
+    } for step in steps]
+    encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _workflow_default_days(steps: tuple[WorkflowStep, ...]) -> int:
+    for step in steps:
+        match = re.search(
+            r"(?:近|最近|过去|last|past)\s*(\d{1,3})\s*(?:天|日|days?)",
+            step.query,
+            re.IGNORECASE,
+        )
+        if match:
+            return max(1, min(366, int(match.group(1))))
+    return 7
+
+
+def _validate_workflow_steps(raw_steps: Any, user: str) -> tuple[WorkflowStep, ...]:
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise ValueError("a completed business query is required")
+    profiles = _user_profiles(user)
+    steps = []
+    for raw in raw_steps[:20]:
+        step = WorkflowStep.from_dict(raw)
+        profile = profiles.get(step.system_id)
+        operation = profile.operation_catalog.get(step.operation_id) if profile else None
+        if profile is None or operation is None or operation.method != "GET":
+            raise ValueError("workflow contains an unavailable read-only operation")
+        for key in (*step.parameter_bindings.keys(), *step.field_mapping.keys()):
+            if re.search(r"password|token|secret|api.?key|cookie|authorization", str(key), re.IGNORECASE):
+                raise ValueError("workflow cannot store credential fields")
+        steps.append(replace(step, system_name=profile.name))
+    return tuple(steps)
+
+
+def _save_workflow(args: Dict[str, Any], user: str) -> Dict[str, Any]:
+    steps = _validate_workflow_steps(args.get("steps"), user)
+    name = str(args.get("name") or "").strip()
+    if not name or len(name) > 120:
+        raise ValueError("workflow name is required and must be at most 120 characters")
+    description = str(args.get("description") or "").strip()[:500]
+    defaults = args.get("default_inputs") or {}
+    if not isinstance(defaults, dict):
+        raise ValueError("default_inputs must be an object")
+    try:
+        days = int(defaults.get("days", _workflow_default_days(steps)))
+    except (TypeError, ValueError):
+        raise ValueError("days must be an integer") from None
+    if days < 1 or days > 366:
+        raise ValueError("days must be between 1 and 366")
+    output = str(defaults.get("output") or args.get("output_format") or "table").strip()
+    if output not in {"table", "xlsx"}:
+        raise ValueError("output must be table or xlsx")
+
+    fingerprint = _workflow_fingerprint(steps)
+    workflows = _user_workflows(user)
+    existing = next(
+        (item for item in workflows.values() if item.fingerprint == fingerprint),
+        None,
+    )
+    workflow_id = existing.id if existing else f"workflow-{fingerprint[:20]}"
+    skill_name = existing.skill_name if existing else f"business-workflow-{fingerprint[:20]}"
+    now = datetime.now().astimezone().isoformat()
+    workflow = WorkflowRecipe(
+        id=workflow_id,
+        name=name,
+        skill_name=skill_name,
+        description=description or f"按已验证步骤查询 {len(steps)} 个业务系统并汇总结果。",
+        steps=steps,
+        inputs=(
+            {
+                "name": "days",
+                "label": "查询天数",
+                "type": "integer",
+                "required": True,
+                "default": days,
+                "minimum": 1,
+                "maximum": 366,
+            },
+            {
+                "name": "output",
+                "label": "输出方式",
+                "type": "enum",
+                "required": True,
+                "default": output,
+                "options": ["table", "xlsx"],
+            },
+        ),
+        output_format=output,
+        fingerprint=fingerprint,
+        created_at=existing.created_at if existing else now,
+        updated_at=now,
+    )
+    workflows[workflow.id] = workflow
+    _save_user_workflows(user, workflows)
+    return {
+        "workflow": _workflow_public(workflow),
+        "updated": existing is not None,
+        "skill": {
+            "name": workflow.skill_name,
+            "display_name": workflow.name,
+            "description": workflow.description,
+        },
+    }
+
+
+def _delete_workflow(args: Dict[str, Any], user: str) -> Dict[str, Any]:
+    workflow_id = str(args.get("workflow_id") or "").strip()
+    workflows = _user_workflows(user)
+    workflow = workflows.pop(workflow_id, None)
+    if workflow is None:
+        raise ValueError("business workflow not found")
+    _save_user_workflows(user, workflows)
+    return {"deleted": workflow_id, "skill_name": workflow.skill_name}
+
+
+def _validate_workflow_inputs(
+    workflow: WorkflowRecipe,
+    raw_inputs: Any,
+) -> Dict[str, Any]:
+    if raw_inputs is None:
+        raw_inputs = {}
+    if not isinstance(raw_inputs, dict):
+        raise ValueError("workflow_inputs must be an object")
+    allowed = {str(item.get("name") or "") for item in workflow.inputs}
+    unknown = set(raw_inputs).difference(allowed)
+    if unknown:
+        raise ValueError(f"unsupported workflow inputs: {', '.join(sorted(unknown))}")
+    values: Dict[str, Any] = {}
+    for item in workflow.inputs:
+        name = str(item.get("name") or "")
+        value = raw_inputs.get(name, item.get("default"))
+        if value is None and item.get("required") is True:
+            raise ValueError(f"workflow input is required: {name}")
+        if item.get("type") == "integer":
+            if isinstance(value, bool):
+                raise ValueError(f"workflow input must be an integer: {name}")
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                raise ValueError(f"workflow input must be an integer: {name}") from None
+            minimum = int(item.get("minimum", value))
+            maximum = int(item.get("maximum", value))
+            if value < minimum or value > maximum:
+                raise ValueError(f"workflow input is outside the allowed range: {name}")
+        elif item.get("type") == "enum":
+            options = [str(option) for option in item.get("options") or []]
+            value = str(value)
+            if value not in options:
+                raise ValueError(f"workflow input is not an allowed option: {name}")
+        values[name] = value
+    return values
+
+
+def _render_workflow_params(
+    profile: SystemProfile,
+    operation: OperationDefinition,
+    step: WorkflowStep,
+    inputs: Dict[str, Any],
+) -> Dict[str, Any]:
+    days = int(inputs.get("days") or 7)
+    today = datetime.now().astimezone().date()
+    start = today - timedelta(days=days - 1)
+    parameters = {item.name: item for item in operation.parameters}
+    params: Dict[str, Any] = {}
+    for name, binding in step.parameter_bindings.items():
+        parameter = parameters.get(name)
+        value_format = parameter.value_format if parameter is not None else ""
+        if binding == "{{date_start}}":
+            params[name] = _format_date(start, value_format)
+        elif binding == "{{date_end}}":
+            params[name] = _format_date(today, value_format, end=True)
+        elif binding == "{{system_id}}":
+            params[name] = profile.id
+        else:
+            params[name] = binding
+    if not step.parameter_bindings:
+        query = step.query or f"近{days}天数据"
+        params = _query_params(profile, operation, query, {})
+    return params
+
+
+def _run_workflow(args: Dict[str, Any], user: str) -> Dict[str, Any]:
+    workflow_id = str(args.get("workflow_id") or "").strip()
+    workflow = _user_workflows(user).get(workflow_id)
+    if workflow is None:
+        raise ValueError("business workflow not found")
+    inputs = _validate_workflow_inputs(workflow, args.get("workflow_inputs"))
+    profiles = _user_profiles(user)
+    rows: list[Dict[str, Any]] = []
+    step_results = []
+    failures = []
+    truncated = False
+    for step in workflow.steps:
+        profile = profiles.get(step.system_id)
+        operation = profile.operation_catalog.get(step.operation_id) if profile else None
+        if profile is None or operation is None or operation.method != "GET":
+            failures.append({
+                "system_id": step.system_id,
+                "operation_id": step.operation_id,
+                "error": "已保存的只读接口当前不可用",
+            })
+            continue
+        try:
+            params = _render_workflow_params(profile, operation, step, inputs)
+            called = _call({
+                "system_id": profile.id,
+                "operation_id": operation.id,
+                "params": params,
+            }, user)
+        except (ConnectorError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            failures.append({
+                "system_id": profile.id,
+                "operation_id": operation.id,
+                "error": str(exc),
+            })
+            continue
+        data = called.get("data")
+        source_rows = data if isinstance(data, list) else [data]
+        added = 0
+        for raw in source_rows:
+            if len(rows) >= 200:
+                truncated = True
+                break
+            if not isinstance(raw, dict):
+                raw = {"value": raw}
+            normalized = {
+                str(step.field_mapping.get(str(key)) or key): value
+                for key, value in raw.items()
+            }
+            normalized.setdefault("source_system_id", profile.id)
+            normalized.setdefault("source_system", profile.name)
+            rows.append(normalized)
+            added += 1
+        step_results.append({
+            "system_id": profile.id,
+            "system_name": profile.name,
+            "operation_id": operation.id,
+            "count": called.get("count"),
+            "returned": added,
+        })
+        truncated = truncated or called.get("truncated") is True
+    if not step_results:
+        raise ValueError("all workflow steps failed")
+
+    result = {
+        "workflow": _workflow_public(workflow),
+        "inputs": inputs,
+        "count": len(rows),
+        "truncated": truncated,
+        "partial": bool(failures),
+        "steps": step_results,
+        "failures": failures,
+        "data": rows,
+        "message": "已按保存的用户级工作流执行，不重新发现接口。",
+    }
+    if inputs.get("output") == "xlsx":
+        columns = []
+        seen = set()
+        for row in rows:
+            for key in row:
+                if key not in seen and len(columns) < 100:
+                    seen.add(key)
+                    columns.append({"key": key, "label": key})
+        result.update(_export({"title": workflow.name, "columns": columns, "rows": rows}, user))
+    return result
 
 
 def _export(args: Dict[str, Any], user: str) -> Dict[str, Any]:
@@ -689,6 +1099,19 @@ def _handle(args: Dict[str, Any], **_kwargs) -> str:
             result = _test_connection(args, user)
         elif action == "auto_query":
             result = _auto_query(args, user)
+        elif action == "list_workflows":
+            result = {
+                "workflows": [
+                    _workflow_public(item)
+                    for item in _user_workflows(user).values()
+                ],
+            }
+        elif action == "save_workflow":
+            result = _save_workflow(args, user)
+        elif action == "delete_workflow":
+            result = _delete_workflow(args, user)
+        elif action == "run_workflow":
+            result = _run_workflow(args, user)
         elif action == "export_xlsx":
             result = _export(args, user)
         else:
@@ -706,7 +1129,9 @@ BUSINESS_SYSTEM_SCHEMA = {
         "description": (
             "调用当前用户已在网页中安全连接的异构业务 REST 系统。优先使用 auto_query 根据自然语言要求"
             "受控发现 OpenAPI 或真实网页只读请求、选择接口、解析时间参数并查询数据；"
-            "也可列出目录、执行已知只读操作并生成 Excel。凭据不会暴露给模型，调用时只使用 system_id；"
+            "也可列出目录、执行已知只读操作、运行当前用户已保存的工作流并生成 Excel。"
+            "运行已选择的业务工作流 Skill 时必须使用 run_workflow，不得重新发现或改选接口。"
+            "凭据不会暴露给模型，调用时只使用 system_id 或 workflow_id；"
             "不得在回答中复述密码、Token 或 API Key。自动发现只允许工具内部执行同源、限量、只读的标准文档和"
             "浏览器网络证据采集，不得改用其他工具猜测路径、端口或子域名。"
         ),
@@ -716,7 +1141,8 @@ BUSINESS_SYSTEM_SCHEMA = {
                 "action": {
                     "type": "string",
                     "enum": [
-                        "list_systems", "list_operations", "call_operation", "auto_query", "export_xlsx",
+                        "list_systems", "list_operations", "call_operation", "auto_query",
+                        "list_workflows", "run_workflow", "export_xlsx",
                     ],
                 },
                 "system_id": {"type": "string", "description": "稳定的系统 ID，例如 plant-a。"},
@@ -728,6 +1154,12 @@ BUSINESS_SYSTEM_SCHEMA = {
                 "params": {"type": "object", "additionalProperties": True},
                 "query": {"type": "string", "description": "用户的自然语言数据要求，供 auto_query 选择接口和解析参数。"},
                 "refresh_discovery": {"type": "boolean"},
+                "workflow_id": {"type": "string", "description": "当前用户已保存的业务工作流 ID。"},
+                "workflow_inputs": {
+                    "type": "object",
+                    "description": "本次工作流输入，只覆盖已声明参数，不修改默认值。",
+                    "additionalProperties": True,
+                },
                 "title": {"type": "string", "description": "Excel 文件标题。"},
                 "columns": {
                     "type": "array",

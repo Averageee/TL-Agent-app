@@ -148,6 +148,8 @@ def test_tool_schema_exposes_safe_high_level_actions_only():
     assert "register_system" not in schema["parameters"]["properties"]["action"]["enum"]
     assert "register_and_discover" not in schema["parameters"]["properties"]["action"]["enum"]
     assert "auto_query" in schema["parameters"]["properties"]["action"]["enum"]
+    assert "run_workflow" in schema["parameters"]["properties"]["action"]["enum"]
+    assert "save_workflow" not in schema["parameters"]["properties"]["action"]["enum"]
     assert "password" not in schema["parameters"]["properties"]
     assert "function" not in schema
 
@@ -532,6 +534,104 @@ def test_systems_are_isolated_by_web_user(tmp_path, monkeypatch):
         assert missing["success"] is False
     finally:
         clear_session_vars(second_tokens)
+
+
+def test_user_workflow_saves_cross_system_steps_and_replays_with_inputs(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    plugin = _load_plugin()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _BusinessHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    tokens = set_session_vars(user_id="u1001", session_id="workflow-session")
+    try:
+        first = _call(
+            plugin,
+            action="register_system",
+            system_id="plant-a",
+            name="A Water Plant",
+            base_url=base_url,
+            auth_type="basic",
+            username="basic-user",
+            password="basic-pass",
+            operation_id="getPlantLevels",
+            path="/levels/plant-a",
+            parameter_names=["date"],
+            rows_path="payload.records",
+        )
+        second = _call(
+            plugin,
+            action="register_system",
+            system_id="plant-b",
+            name="B Water Plant",
+            base_url=base_url,
+            auth_type="bearer",
+            token="bearer-secret",
+            operation_id="manualLevels",
+            path="/manual-data",
+            rows_path="rows",
+        )
+        assert first["success"] is True
+        assert second["success"] is True
+
+        queried_a = _call(
+            plugin,
+            action="auto_query",
+            system_id="plant-a",
+            query="查询近7天液位",
+        )
+        queried_b = _call(
+            plugin,
+            action="auto_query",
+            system_id="plant-b",
+            query="查询近7天液位",
+        )
+        saved = _call(
+            plugin,
+            action="save_workflow",
+            name="Two Plant Levels",
+            default_inputs={"days": 7, "output": "table"},
+            steps=[queried_a["workflow_step"], queried_b["workflow_step"]],
+        )
+        assert saved["success"] is True
+        assert saved["workflow"]["step_count"] == 2
+        assert saved["skill"]["name"].startswith("business-workflow-")
+
+        replayed = _call(
+            plugin,
+            action="run_workflow",
+            workflow_id=saved["workflow"]["id"],
+            workflow_inputs={"days": 30, "output": "table"},
+        )
+        assert replayed["success"] is True
+        assert replayed["inputs"] == {"days": 30, "output": "table"}
+        assert replayed["count"] == 2
+        assert {item["source_system_id"] for item in replayed["data"]} == {"plant-a", "plant-b"}
+        assert replayed["partial"] is False
+
+        blocked_delete = _call(plugin, action="delete_system", system_id="plant-a")
+        assert blocked_delete["success"] is False
+        assert "referenced by workflows" in blocked_delete["error"]
+        stored = (tmp_path / "business_workflows.json").read_text(encoding="utf-8")
+        assert "basic-pass" not in stored
+        assert "bearer-secret" not in stored
+    finally:
+        clear_session_vars(tokens)
+        server.shutdown()
+        server.server_close()
+
+    other_tokens = set_session_vars(user_id="u1002")
+    try:
+        assert _call(plugin, action="list_workflows") == {"success": True, "workflows": []}
+        forbidden = _call(
+            plugin,
+            action="run_workflow",
+            workflow_id=saved["workflow"]["id"],
+            workflow_inputs={"days": 7, "output": "table"},
+        )
+        assert forbidden["success"] is False
+    finally:
+        clear_session_vars(other_tokens)
 
 
 def test_auth_type_change_requires_matching_credentials(tmp_path, monkeypatch):

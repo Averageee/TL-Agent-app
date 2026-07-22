@@ -85,6 +85,12 @@ def _make_app(adapter: APIServerAdapter) -> web.Application:
         "/api/business-systems/{system_id}",
         adapter._handle_delete_business_system,
     )
+    app.router.add_get("/api/business-workflows", adapter._handle_list_business_workflows)
+    app.router.add_post("/api/business-workflows", adapter._handle_save_business_workflow)
+    app.router.add_delete(
+        "/api/business-workflows/{workflow_id}",
+        adapter._handle_delete_business_workflow,
+    )
     return app
 
 
@@ -225,6 +231,70 @@ async def test_business_system_connection_endpoints_use_authenticated_plugin_dis
     ]
     assert calls[1][0] == "u1001"
     assert "ignored" not in calls[1][1]
+
+
+@pytest.mark.asyncio
+async def test_completed_business_run_saves_and_installs_owned_workflow_skill(
+    adapter,
+    tmp_path,
+    monkeypatch,
+):
+    skills_path = tmp_path / "web_user_skills.json"
+    monkeypatch.setattr(adapter, "_web_user_skills_path", lambda: skills_path)
+    adapter._run_statuses["run-owned"] = {
+        "run_id": "run-owned",
+        "status": "completed",
+        "owner": "u1001",
+        "business_workflow_candidate": {
+            "eligible": True,
+            "suggested_name": "多系统液位汇总",
+            "default_inputs": {"days": 7, "output": "table"},
+        },
+        "business_workflow_steps": [
+            {"system_id": "plant-a", "operation_id": "levels", "parameter_bindings": {}},
+            {"system_id": "plant-b", "operation_id": "levels", "parameter_bindings": {}},
+        ],
+    }
+    calls = []
+
+    async def dispatch(user, args):
+        calls.append((user, args))
+        return {
+            "success": True,
+            "updated": False,
+            "workflow": {"id": "workflow-owned", "name": args["name"]},
+            "skill": {
+                "name": "business-workflow-owned",
+                "display_name": args["name"],
+                "description": "Owned workflow",
+            },
+        }
+
+    with patch.object(adapter, "_run_business_system_action", new=AsyncMock(side_effect=dispatch)):
+        async with TestClient(TestServer(_make_app(adapter))) as client:
+            response = await client.post(
+                "/api/business-workflows",
+                headers=_headers(adapter, "u1001"),
+                json={
+                    "run_id": "run-owned",
+                    "name": "四水厂液位汇总",
+                    "default_inputs": {"days": 30, "output": "table"},
+                },
+            )
+            forbidden = await client.post(
+                "/api/business-workflows",
+                headers=_headers(adapter, "admin"),
+                json={"run_id": "run-owned", "name": "越权保存"},
+            )
+
+    assert response.status == 201
+    assert forbidden.status == 401
+    assert calls[0][0] == "u1001"
+    assert calls[0][1]["action"] == "save_workflow"
+    assert calls[0][1]["default_inputs"]["days"] == 30
+    assert json.loads(skills_path.read_text(encoding="utf-8")) == {
+        "u1001": ["business-workflow-owned"],
+    }
 
 
 @pytest.mark.asyncio

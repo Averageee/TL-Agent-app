@@ -145,7 +145,7 @@ def test_lab_water_plants_each_expose_three_read_only_operations():
         "water-d": {
             "credentials": ("water_d_reader", "LabWaterD-2026!"),
             "operations": {
-                "pump-stations": ("items", 3),
+                "tank-levels": ("metrics.waterLevelDaily", 7),
                 "pressures": ("data.pressureHistory", 7),
                 "alarms": ("records", 4),
             },
@@ -185,6 +185,43 @@ def test_lab_water_plants_each_expose_three_read_only_operations():
     ))), "data.series")[0]["waterLevel"] == 2.31
 
 
+def test_lab_water_plants_expose_thirty_days_of_comparable_level_data():
+    lab = BusinessLab()
+    plants = {
+        "water": ("water_reader", "LabWater-2026!", "levels", "data.series", "waterLevel"),
+        "water-b": ("water_b_reader", "LabWaterB-2026!", "levels", "payload.levelHistory", "levelMeters"),
+        "water-c": ("water_c_reader", "LabWaterC-2026!", "reservoir-levels", "result.reservoirLevels", "level"),
+        "water-d": ("water_d_reader", "LabWaterD-2026!", "tank-levels", "metrics.waterLevelDaily", "currentDepthMeters"),
+    }
+
+    for system, (username, password, operation, rows_path, value_field) in plants.items():
+        login = asyncio.run(lab.handle(
+            _Request(f"{system}/login", method="POST", body={"username": username, "password": password}),
+            _allow_admin,
+        ))
+        token = _json(login)["access_token"]
+        response = asyncio.run(lab.handle(
+            _Request(
+                f"{system}/{operation}",
+                headers={"Authorization": f"Bearer {token}"},
+                query={"startTime": "2026-06-23", "endTime": "2026-07-22", "pageSize": "50"},
+            ),
+            _allow_admin,
+        ))
+        rows = _rows_at(_json(response), rows_path)
+        assert len(rows) == 30
+        assert all(isinstance(row[value_field], float) for row in rows)
+
+    d_rows = _rows_at(_json(asyncio.run(lab.handle(
+        _Request(
+            "water-d/tank-levels",
+            headers={"Authorization": "Bearer lab-water-d-token-2026"},
+        ),
+        _allow_admin,
+    ))), "metrics.waterLevelDaily")
+    assert min(row["currentDepthMeters"] for row in d_rows) < d_rows[0]["lowerControlMeters"]
+
+
 def test_lab_water_control_summary_uses_nginx_spa_origin():
     lab = BusinessLab()
     summary = asyncio.run(lab.handle(_Request("control/summary"), _allow_admin))
@@ -198,6 +235,11 @@ def test_lab_water_control_summary_uses_nginx_spa_origin():
         "http://127.0.0.1/lab/water-d",
     ]
     assert all(len(item["operations"]) == 3 for item in water_systems)
+    assert water_systems[-1]["operations"][0] == {
+        "label": "调蓄池水位",
+        "path": "/lab-api/water-d/tank-levels",
+        "rowsPath": "metrics.waterLevelDaily",
+    }
 
 
 def test_lab_control_requires_admin():

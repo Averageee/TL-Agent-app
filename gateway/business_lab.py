@@ -7,7 +7,7 @@ import base64
 import hmac
 import threading
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict
 
 from aiohttp import web
@@ -21,6 +21,10 @@ _INVENTORY_TOKEN = "lab-inventory-token-2026"
 _ASSETS_API_KEY = "lab-assets-key-2026"
 _FAULT_MODES = {"healthy", "slow", "unauthorized", "server_error"}
 _WATER_DATES = [f"2026-07-{day:02d} 08:00:00" for day in range(15, 22)]
+_WATER_MONTH_DATES = [
+    (datetime(2026, 6, 23, 8) + timedelta(days=offset)).strftime("%Y-%m-%d %H:%M:%S")
+    for offset in range(30)
+]
 
 _CRM_CUSTOMERS = [
     {"customerId": "C-1001", "customerName": "北辰制造", "region": "华东", "accountHealth": "healthy", "annualValue": 128.5},
@@ -51,7 +55,11 @@ _ASSET_DEVICES = [
 
 _WATER_A_LEVELS = [
     {"stationName": "进水泵房", "collectTime": time, "waterLevel": level, "unit": "m"}
-    for time, level in zip(_WATER_DATES, [2.31, 2.42, 2.38, 2.55, 2.61, 2.47, 2.52])
+    for time, level in zip(_WATER_MONTH_DATES, [
+        2.31, 2.34, 2.29, 2.36, 2.41, 2.38, 2.43, 2.46, 2.44, 2.49,
+        2.52, 2.48, 2.55, 2.58, 2.54, 2.60, 2.63, 2.59, 2.66, 2.61,
+        2.57, 2.64, 2.68, 2.62, 2.58, 2.53, 2.56, 2.60, 2.57, 2.59,
+    ])
 ]
 _WATER_A_PUMPS = [
     {"stationId": "A-PS-01", "stationName": "取水泵站", "pumpCount": 5, "runningPumpCount": 3, "status": "running"},
@@ -68,12 +76,17 @@ _WATER_A_FLOWS = [
 ]
 
 _WATER_B_LEVELS = [
-    {"site": "北区清水池", "sampledAt": time, "levelMeters": level, "capacityPercent": capacity}
-    for time, level, capacity in zip(
-        _WATER_DATES,
-        [3.82, 3.76, 3.91, 4.02, 3.95, 3.88, 3.97],
-        [73, 72, 75, 77, 76, 74, 76],
-    )
+    {
+        "site": "北区清水池",
+        "sampledAt": time,
+        "levelMeters": level,
+        "capacityPercent": round(level / 5.2 * 100),
+    }
+    for time, level in zip(_WATER_MONTH_DATES, [
+        3.82, 3.78, 3.75, 3.80, 3.86, 3.89, 3.85, 3.91, 3.95, 3.92,
+        3.98, 4.02, 3.99, 4.05, 4.08, 4.03, 3.97, 3.94, 3.90, 3.88,
+        3.84, 3.87, 3.91, 3.96, 4.00, 3.98, 3.93, 3.89, 3.92, 3.95,
+    ])
 ]
 _WATER_B_PUMPS = [
     {"code": "B-P01", "name": "东城加压站", "pumpTotal": 4, "pumpsOnline": 3, "serviceArea": "东城片区"},
@@ -93,7 +106,11 @@ _WATER_B_QUALITY = [
 
 _WATER_C_LEVELS = [
     {"reservoir": "二期清水池", "timestamp": time, "level": level, "highLimit": 5.2, "lowLimit": 2.4}
-    for time, level in zip(_WATER_DATES, [4.18, 4.12, 4.25, 4.33, 4.28, 4.21, 4.30])
+    for time, level in zip(_WATER_MONTH_DATES, [
+        4.05, 4.08, 4.12, 4.09, 4.15, 4.18, 4.22, 4.19, 4.25, 4.29,
+        4.27, 4.33, 4.37, 4.35, 4.41, 4.45, 4.42, 4.48, 4.52, 4.49,
+        4.55, 4.58, 4.54, 4.60, 4.62, 4.57, 4.53, 4.56, 4.59, 4.61,
+    ])
 ]
 _WATER_C_FLOWS = [
     {"timestamp": time, "rawWaterM3h": raw, "supplyWaterM3h": supply, "recoveryRate": recovery}
@@ -113,10 +130,19 @@ _WATER_C_ENERGY = [
     )
 ]
 
-_WATER_D_PUMPS = [
-    {"pumpStationCode": "D-S01", "pumpStationName": "西郊一级站", "installedPumps": 6, "activePumps": 4, "frequencyHz": 42.5},
-    {"pumpStationCode": "D-S02", "pumpStationName": "新区二级站", "installedPumps": 5, "activePumps": 3, "frequencyHz": 39.8},
-    {"pumpStationCode": "D-S03", "pumpStationName": "机场加压站", "installedPumps": 4, "activePumps": 3, "frequencyHz": 45.2},
+_WATER_D_LEVELS = [
+    {
+        "tankLabel": "西郊调蓄池",
+        "recordedAt": time,
+        "currentDepthMeters": level,
+        "upperControlMeters": 3.6,
+        "lowerControlMeters": 2.8,
+    }
+    for time, level in zip(_WATER_MONTH_DATES, [
+        3.18, 3.14, 3.09, 3.12, 3.20, 3.24, 3.19, 3.27, 3.31, 3.28,
+        3.35, 3.38, 3.33, 3.29, 3.22, 3.16, 3.10, 3.04, 2.98, 2.92,
+        2.68, 2.88, 2.96, 3.05, 3.12, 3.20, 3.26, 3.31, 3.37, 3.42,
+    ])
 ]
 _WATER_D_PRESSURES = [
     {"monitorPoint": "西郊主干管", "measuredAt": time, "pressureMpa": pressure, "targetMpa": 0.36}
@@ -177,7 +203,7 @@ _WATER_PLANTS = {
         "password": "LabWaterD-2026!",
         "token": "lab-water-d-token-2026",
         "operations": {
-            "pump-stations": {"label": "泵站设备", "rows_path": "items", "rows": _WATER_D_PUMPS},
+            "tank-levels": {"label": "调蓄池水位", "rows_path": "metrics.waterLevelDaily", "rows": _WATER_D_LEVELS, "time_field": "recordedAt"},
             "pressures": {"label": "管网压力", "rows_path": "data.pressureHistory", "rows": _WATER_D_PRESSURES, "time_field": "measuredAt"},
             "alarms": {"label": "运行告警", "rows_path": "records", "rows": _WATER_D_ALARMS, "time_field": "alarmTime"},
         },

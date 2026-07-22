@@ -807,6 +807,7 @@ class APIServerAdapter(BasePlatformAdapter):
         self._run_approval_sessions: Dict[str, str] = {}
         self._session_db: Optional[Any] = None  # Lazy-init SessionDB for session continuity
         self._web_auth_lock = threading.Lock()
+        self._web_user_skills_lock = threading.Lock()
 
     @staticmethod
     def _parse_cors_origins(value: Any) -> tuple[str, ...]:
@@ -1357,6 +1358,9 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        user, user_err = self._current_web_user_id_or_error(request)
+        if user_err is not None:
+            user = ""
 
         try:
             from tools.skills_tool import _find_all_skills, _sort_skills
@@ -1381,6 +1385,32 @@ class APIServerAdapter(BasePlatformAdapter):
                 version = web_versions.get(str(skill.get("name") or ""))
                 if version:
                     skill["version"] = version
+            workflow_result = (
+                await self._run_business_system_action(user, {"action": "list_workflows"})
+                if user else {"success": True, "workflows": []}
+            )
+            if workflow_result.get("success"):
+                for workflow in workflow_result.get("workflows") or []:
+                    if not isinstance(workflow, dict):
+                        continue
+                    skill_name = str(workflow.get("skill_name") or "").strip()
+                    if not skill_name:
+                        continue
+                    skills.append({
+                        "name": skill_name,
+                        "display_name": str(workflow.get("name") or skill_name),
+                        "description": str(workflow.get("description") or ""),
+                        "category": "业务工作流",
+                        "version": "1.0.0",
+                        "source": "business_workflow",
+                        "workflow_id": str(workflow.get("id") or ""),
+                        "input_schema": workflow.get("input_schema") or [],
+                        "command": skill_name,
+                    })
+                skills.sort(key=lambda item: (
+                    str(item.get("category") or ""),
+                    str(item.get("display_name") or item.get("name") or ""),
+                ))
         except Exception:
             logger.exception("GET /v1/skills failed")
             return web.json_response(
@@ -4705,6 +4735,26 @@ FETCH FIRST 10001 ROWS ONLY
             pass
         return {}
 
+    def _write_user_skills_store(self, store: Dict[str, Any]) -> None:
+        path = self._web_user_skills_path()
+        serialized = json.dumps(store, ensure_ascii=False)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(serialized, encoding="utf-8")
+        tmp.replace(path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+    def _set_user_skills(self, user: str, skills: List[str]) -> List[str]:
+        normalized = self._normalize_skill_name_list(skills)
+        with self._web_user_skills_lock:
+            store = self._load_user_skills_store()
+            store[user] = normalized
+            self._write_user_skills_store(store)
+        return normalized
+
     @staticmethod
     def _normalize_skill_name_list(raw: Any) -> List[str]:
         """归一化技能名列表:去空白、去重(保序)、单名≤64、最多 200 个。"""
@@ -4751,15 +4801,8 @@ FETCH FIRST 10001 ROWS ONLY
             return web.json_response(
                 _openai_error("body must be {skills:[...]}", code="invalid_body"), status=400)
         skills = self._normalize_skill_name_list(body.get("skills"))
-        store = self._load_user_skills_store()
-        store[user] = skills
-        path = self._web_user_skills_path()
         try:
-            serialized = json.dumps(store, ensure_ascii=False)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".json.tmp")
-            tmp.write_text(serialized, encoding="utf-8")
-            tmp.replace(path)  # 原子替换
+            skills = self._set_user_skills(user, skills)
         except Exception as exc:
             return web.json_response(_openai_error(f"save failed: {exc}"), status=500)
         return web.json_response({"object": "saved", "count": len(skills)})
@@ -6407,6 +6450,98 @@ FETCH FIRST 10001 ROWS ONLY
             bool(result.get("success")),
         )
         return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
+
+    async def _handle_list_business_workflows(self, request: "web.Request") -> "web.Response":
+        user, error = await self._business_system_request_user(request)
+        if error is not None:
+            return error
+        result = await self._run_business_system_action(user, {"action": "list_workflows"})
+        status = 200 if result.get("success") else 400
+        return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
+
+    async def _handle_save_business_workflow(self, request: "web.Request") -> "web.Response":
+        user, error = await self._business_system_request_user(request)
+        if error is not None:
+            return error
+        body, error = await self._read_json_body(request)
+        if error is not None:
+            return error
+        run_id = str(body.get("run_id") or "").strip()
+        run_status = self._run_statuses.get(run_id)
+        if run_status is None:
+            return web.json_response(_openai_error("查询记录不存在", code="run_not_found"), status=404)
+        _owner, owner_error = self._require_run_owner(request, run_status)
+        if owner_error is not None:
+            return owner_error
+        candidate = run_status.get("business_workflow_candidate") or {}
+        steps = run_status.get("business_workflow_steps") or []
+        if run_status.get("status") != "completed" or candidate.get("eligible") is not True or not steps:
+            return web.json_response(
+                _openai_error("本次查询尚未形成完整可复用流程", code="workflow_not_eligible"),
+                status=422,
+            )
+        result = await self._run_business_system_action(user, {
+            "action": "save_workflow",
+            "name": str(body.get("name") or candidate.get("suggested_name") or "业务数据查询").strip(),
+            "description": str(body.get("description") or "").strip(),
+            "default_inputs": body.get("default_inputs") or candidate.get("default_inputs") or {},
+            "steps": steps,
+        })
+        if not result.get("success"):
+            return web.json_response(result, status=422, headers={"Cache-Control": "no-store"})
+        skill_name = str((result.get("skill") or {}).get("name") or "").strip()
+        try:
+            installed = self._normalize_skill_name_list(
+                self._load_user_skills_store().get(user)
+            )
+            if skill_name and skill_name not in installed:
+                installed.append(skill_name)
+            self._set_user_skills(user, installed)
+        except Exception as exc:
+            if result.get("updated") is not True:
+                await self._run_business_system_action(user, {
+                    "action": "delete_workflow",
+                    "workflow_id": str((result.get("workflow") or {}).get("id") or ""),
+                })
+            logger.exception("[api_server] installing generated workflow skill failed user=%s", user)
+            return web.json_response(_openai_error(f"保存个人技能失败: {exc}"), status=500)
+        self._set_run_status(
+            run_id,
+            run_status.get("status", "completed"),
+            business_workflow_saved=result.get("workflow"),
+        )
+        logger.info(
+            "[api_server] business workflow skill saved user=%s workflow=%s updated=%s",
+            user,
+            str((result.get("workflow") or {}).get("id") or "")[:96],
+            bool(result.get("updated")),
+        )
+        return web.json_response(
+            result,
+            status=200 if result.get("updated") else 201,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def _handle_delete_business_workflow(self, request: "web.Request") -> "web.Response":
+        user, error = await self._business_system_request_user(request)
+        if error is not None:
+            return error
+        workflow_id = str(request.match_info.get("workflow_id") or "").strip()
+        result = await self._run_business_system_action(user, {
+            "action": "delete_workflow",
+            "workflow_id": workflow_id,
+        })
+        if not result.get("success"):
+            return web.json_response(result, status=404, headers={"Cache-Control": "no-store"})
+        skill_name = str(result.get("skill_name") or "").strip()
+        try:
+            installed = self._normalize_skill_name_list(
+                self._load_user_skills_store().get(user)
+            )
+            self._set_user_skills(user, [name for name in installed if name != skill_name])
+        except Exception:
+            logger.exception("[api_server] removing deleted workflow skill failed user=%s", user)
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def _handle_business_lab(self, request: "web.Request") -> "web.Response":
         """Serve fixed fake systems used for connector acceptance testing."""
@@ -9053,6 +9188,7 @@ FETCH FIRST 10001 ROWS ONLY
                 })
             elif event_type == "tool.completed":
                 current = self._run_statuses.get(run_id, {})
+                workflow_candidate = current.get("business_workflow_candidate")
                 tool_calls = list(current.get("tool_calls") or [])
                 for item in reversed(tool_calls):
                     if item.get("tool") == (tool_name or "unknown") and item.get("status") == "running":
@@ -9089,6 +9225,66 @@ FETCH FIRST 10001 ROWS ONLY
                         kb_search_attempts=int(current.get("kb_search_attempts") or 0) + 1,
                         kb_search_hits=int(current.get("kb_search_hits") or 0) + int(hit_count > 0),
                     )
+                elif tool_name == "business_system":
+                    try:
+                        raw_result = kwargs.get("result")
+                        parsed = json.loads(raw_result) if isinstance(raw_result, str) else raw_result
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        parsed = None
+                    current = self._run_statuses.get(run_id, {})
+                    steps = list(current.get("business_workflow_steps") or [])
+                    failed = current.get("business_workflow_failed") is True
+                    if isinstance(parsed, dict) and parsed.get("success") is False:
+                        failed = True
+                    step = parsed.get("workflow_step") if isinstance(parsed, dict) else None
+                    if isinstance(step, dict):
+                        key = (
+                            str(step.get("system_id") or ""),
+                            str(step.get("operation_id") or ""),
+                        )
+                        steps = [
+                            item for item in steps
+                            if (
+                                str(item.get("system_id") or ""),
+                                str(item.get("operation_id") or ""),
+                            ) != key
+                        ]
+                        steps.append(step)
+                    if steps:
+                        query = " ".join(str(item.get("query") or "") for item in steps)
+                        days_match = re.search(
+                            r"(?:近|最近|过去|last|past)\s*(\d{1,3})\s*(?:天|日|days?)",
+                            query,
+                            re.IGNORECASE,
+                        )
+                        days = max(1, min(366, int(days_match.group(1)))) if days_match else 7
+                        systems = []
+                        for item in steps:
+                            system = {
+                                "id": str(item.get("system_id") or ""),
+                                "name": str(item.get("system_name") or item.get("system_id") or ""),
+                            }
+                            if system not in systems:
+                                systems.append(system)
+                        metric_name = "液位" if re.search(r"水位|液位|池位", query) else "业务数据"
+                        workflow_candidate = {
+                            "run_id": run_id,
+                            "eligible": not failed,
+                            "recommended": len(steps) > 1,
+                            "step_count": len(steps),
+                            "systems": systems,
+                            "suggested_name": (
+                                f"多系统{metric_name}汇总" if len(systems) > 1 else f"{systems[0]['name']}{metric_name}查询"
+                            ),
+                            "default_inputs": {"days": days, "output": "table"},
+                        }
+                    self._set_run_status(
+                        run_id,
+                        current.get("status", "running"),
+                        business_workflow_steps=steps,
+                        business_workflow_failed=failed,
+                        business_workflow_candidate=workflow_candidate,
+                    )
                 error_detail = ""
                 if kwargs.get("is_error", False):
                     raw_result = kwargs.get("result")
@@ -9104,6 +9300,7 @@ FETCH FIRST 10001 ROWS ONLY
                     "duration": round(kwargs.get("duration", 0), 3),
                     "error": kwargs.get("is_error", False),
                     "error_detail": error_detail,
+                    "workflow_candidate": workflow_candidate,
                 })
             elif event_type == "reasoning.available":
                 if preview:
@@ -9293,12 +9490,13 @@ FETCH FIRST 10001 ROWS ONLY
             return web.json_response(_openai_error("Invalid JSON"), status=400)
 
         raw_input = body.get("input")
-        if not raw_input:
+        raw_skills = body.get("skills")
+        if not raw_input and not (isinstance(raw_skills, list) and raw_skills):
             return web.json_response(_openai_error("Missing 'input' field"), status=400)
 
         user_message = raw_input if isinstance(raw_input, str) else (raw_input[-1].get("content", "") if isinstance(raw_input, list) else "")
         if not user_message:
-            return web.json_response(_openai_error("No user message found in input"), status=400)
+            user_message = "执行已选择的技能。"
 
         instructions = body.get("instructions")
         previous_response_id = body.get("previous_response_id")
@@ -9312,16 +9510,35 @@ FETCH FIRST 10001 ROWS ONLY
                 run_toolsets = None
 
         # 可选:专家技能(list[str])——加载选中技能内容,追加到 system prompt(instructions)后。
-        raw_skills = body.get("skills")
         skill_names: List[str] = []
+        workflow_skill_names: List[str] = []
         database_scopes: List[Dict[str, Any]] = []
         skill_databases: List[Dict[str, Any]] = []
         if isinstance(raw_skills, list):
             skill_names = [str(s).strip() for s in raw_skills if isinstance(s, str) and str(s).strip()]
-            preamble = self._load_skills_preamble(skill_names)
+            workflow_result = await self._run_business_system_action(
+                run_owner,
+                {"action": "list_workflows"},
+            )
+            workflow_by_skill = {
+                str(item.get("skill_name") or ""): item
+                for item in workflow_result.get("workflows") or []
+                if isinstance(item, dict) and str(item.get("skill_name") or "")
+            } if workflow_result.get("success") else {}
+            workflow_skill_names = [name for name in skill_names if name in workflow_by_skill]
+            installed = set(self._normalize_skill_name_list(
+                self._load_user_skills_store().get(run_owner)
+            ))
+            if any(name not in installed for name in workflow_skill_names):
+                return web.json_response(
+                    _openai_error("个人业务技能未安装或无权使用", code="skill_forbidden"),
+                    status=403,
+                )
+            standard_skill_names = [name for name in skill_names if name not in workflow_by_skill]
+            preamble = self._load_skills_preamble(standard_skill_names)
             if preamble:
                 instructions = ((instructions or "").strip() + "\n\n" + preamble).strip()
-            skill_toolsets, skill_databases, database_scopes, database_preamble = self._load_skill_runtime_bindings(skill_names)
+            skill_toolsets, skill_databases, database_scopes, database_preamble = self._load_skill_runtime_bindings(standard_skill_names)
             if skill_databases:
                 # Database bindings are an allowlist for this run. Starting from the
                 # platform defaults would also expose unrelated database MCPs.
@@ -9332,6 +9549,36 @@ FETCH FIRST 10001 ROWS ONLY
                         run_toolsets = run_toolsets + [toolset]
             if database_preamble:
                 instructions = ((instructions or "").strip() + "\n\n" + database_preamble).strip()
+            raw_skill_inputs = body.get("skill_inputs") or {}
+            if not isinstance(raw_skill_inputs, dict):
+                return web.json_response(
+                    _openai_error("skill_inputs must be an object", code="invalid_skill_inputs"),
+                    status=400,
+                )
+            workflow_blocks = []
+            for name in workflow_skill_names:
+                workflow = workflow_by_skill[name]
+                inputs = raw_skill_inputs.get(name) or {}
+                if not isinstance(inputs, dict):
+                    return web.json_response(
+                        _openai_error("业务技能参数必须是对象", code="invalid_skill_inputs"),
+                        status=400,
+                    )
+                workflow_blocks.append(
+                    "[IMPORTANT: 已选择个人业务技能「"
+                    + str(workflow.get("name") or name)
+                    + "」。必须调用 business_system，action=run_workflow，workflow_id="
+                    + json.dumps(str(workflow.get("id") or ""), ensure_ascii=False)
+                    + "，workflow_inputs="
+                    + json.dumps(inputs, ensure_ascii=False, separators=(",", ":"))
+                    + "。必须使用已保存接口，不得重新发现、改选接口或要求用户重复描述流程。]"
+                )
+            if workflow_blocks:
+                instructions = (
+                    (instructions or "").strip() + "\n\n" + "\n".join(workflow_blocks)
+                ).strip()
+                if run_toolsets is not None and "business_systems" not in run_toolsets:
+                    run_toolsets = run_toolsets + ["business_systems"]
 
         # 可选:专家团(阶段4)——team_members=[{name,role,instructions,toolsets,skills}]。
         # 把成员完整配置组装成团长前导,并确保团长有 delegation 工具集可委派。
@@ -9675,6 +9922,9 @@ FETCH FIRST 10001 ROWS ONLY
                 else:
                     final_response = result.get("final_response", "") if isinstance(result, dict) else ""
                     llm_output, llm_output_recorded = self._final_llm_output(result)
+                    workflow_candidate = self._run_statuses.get(run_id, {}).get(
+                        "business_workflow_candidate"
+                    )
                     q.put_nowait({
                         "event": "run.completed",
                         "run_id": run_id,
@@ -9683,6 +9933,7 @@ FETCH FIRST 10001 ROWS ONLY
                         "llm_output": llm_output,
                         "llm_output_recorded": llm_output_recorded,
                         "usage": usage,
+                        "workflow_candidate": workflow_candidate,
                     })
                     self._set_run_status(
                         run_id,
@@ -10136,6 +10387,18 @@ FETCH FIRST 10001 ROWS ONLY
             self._app.router.add_delete(
                 "/api/business-systems/{system_id}",
                 self._handle_delete_business_system,
+            )
+            self._app.router.add_get(
+                "/api/business-workflows",
+                self._handle_list_business_workflows,
+            )
+            self._app.router.add_post(
+                "/api/business-workflows",
+                self._handle_save_business_workflow,
+            )
+            self._app.router.add_delete(
+                "/api/business-workflows/{workflow_id}",
+                self._handle_delete_business_workflow,
             )
             self._app.router.add_route("*", "/lab-api/{tail:.*}", self._handle_business_lab)
             self._app.router.add_post("/api/attachment-uploads", self._handle_init_attachment_upload)
