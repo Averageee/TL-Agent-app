@@ -27,6 +27,13 @@ def _allow_admin(_request):
     return "admin", None
 
 
+def _rows_at(payload, path):
+    current = payload
+    for part in path.split("."):
+        current = current[part]
+    return current
+
+
 def test_lab_crm_basic_openapi_and_pagination():
     lab = BusinessLab()
     authorization = "Basic " + base64.b64encode(b"crm_reader:LabCrm-2026!").decode("ascii")
@@ -108,39 +115,89 @@ def test_lab_assets_api_key_and_fault_control():
     assert "Authorization" not in serialized_logs
 
 
-def test_lab_water_form_login_and_date_range_query():
+def test_lab_water_plants_each_expose_three_read_only_operations():
     lab = BusinessLab()
-    login = asyncio.run(lab.handle(
-        _Request(
-            "water/login",
-            method="POST",
-            body={"username": "water_reader", "password": "LabWater-2026!"},
-        ),
-        _allow_admin,
-    ))
-    token = _json(login)["access_token"]
-    levels = asyncio.run(lab.handle(
+    plants = {
+        "water": {
+            "credentials": ("water_reader", "LabWater-2026!"),
+            "operations": {
+                "levels": ("data.series", 7),
+                "pump-stations": ("data.pumpStations", 3),
+                "flows": ("data.flowReadings", 7),
+            },
+        },
+        "water-b": {
+            "credentials": ("water_b_reader", "LabWaterB-2026!"),
+            "operations": {
+                "levels": ("payload.levelHistory", 7),
+                "pump-stations": ("payload.stations", 4),
+                "quality": ("payload.qualitySamples", 7),
+            },
+        },
+        "water-c": {
+            "credentials": ("water_c_reader", "LabWaterC-2026!"),
+            "operations": {
+                "reservoir-levels": ("result.reservoirLevels", 7),
+                "flows": ("result.flowSeries", 7),
+                "energy": ("result.energyMeters", 7),
+            },
+        },
+        "water-d": {
+            "credentials": ("water_d_reader", "LabWaterD-2026!"),
+            "operations": {
+                "pump-stations": ("items", 3),
+                "pressures": ("data.pressureHistory", 7),
+                "alarms": ("records", 4),
+            },
+        },
+    }
+
+    for system, plant in plants.items():
+        username, password = plant["credentials"]
+        login = asyncio.run(lab.handle(
+            _Request(
+                f"{system}/login",
+                method="POST",
+                body={"username": username, "password": password},
+            ),
+            _allow_admin,
+        ))
+        assert login.status == 200
+        token = _json(login)["access_token"]
+        for operation, (rows_path, expected_count) in plant["operations"].items():
+            response = asyncio.run(lab.handle(
+                _Request(
+                    f"{system}/{operation}",
+                    headers={"Authorization": f"Bearer {token}"},
+                    query={"startTime": "2026-07-15", "endTime": "2026-07-21", "pageSize": "50"},
+                ),
+                _allow_admin,
+            ))
+            assert response.status == 200
+            assert len(_rows_at(_json(response), rows_path)) == expected_count
+
+    assert _rows_at(_json(asyncio.run(lab.handle(
         _Request(
             "water/levels",
-            headers={"Authorization": f"Bearer {token}"},
-            query={"startTime": "2026-07-15", "endTime": "2026-07-21", "pageSize": "50"},
+            headers={"Authorization": "Bearer lab-water-token-2026"},
         ),
         _allow_admin,
-    ))
-
-    assert login.status == 200
-    assert levels.status == 200
-    assert len(_json(levels)["data"]["series"]) == 7
-    assert _json(levels)["data"]["series"][0]["waterLevel"] == 2.31
+    ))), "data.series")[0]["waterLevel"] == 2.31
 
 
 def test_lab_water_control_summary_uses_nginx_spa_origin():
     lab = BusinessLab()
     summary = asyncio.run(lab.handle(_Request("control/summary"), _allow_admin))
 
-    water = next(item for item in _json(summary)["systems"] if item["id"] == "lab-water")
-    assert water["page"] == "/lab/water"
-    assert water["agentBaseUrl"] == "http://127.0.0.1/lab/water"
+    water_systems = [item for item in _json(summary)["systems"] if item["id"].startswith("lab-water")]
+    assert [item["id"] for item in water_systems] == ["lab-water", "lab-water-b", "lab-water-c", "lab-water-d"]
+    assert [item["agentBaseUrl"] for item in water_systems] == [
+        "http://127.0.0.1/lab/water",
+        "http://127.0.0.1/lab/water-b",
+        "http://127.0.0.1/lab/water-c",
+        "http://127.0.0.1/lab/water-d",
+    ]
+    assert all(len(item["operations"]) == 3 for item in water_systems)
 
 
 def test_lab_control_requires_admin():

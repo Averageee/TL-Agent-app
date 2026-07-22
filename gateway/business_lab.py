@@ -19,10 +19,8 @@ _INVENTORY_USER = "inventory_reader"
 _INVENTORY_PASSWORD = "LabInventory-2026!"
 _INVENTORY_TOKEN = "lab-inventory-token-2026"
 _ASSETS_API_KEY = "lab-assets-key-2026"
-_WATER_USER = "water_reader"
-_WATER_PASSWORD = "LabWater-2026!"
-_WATER_TOKEN = "lab-water-token-2026"
 _FAULT_MODES = {"healthy", "slow", "unauthorized", "server_error"}
+_WATER_DATES = [f"2026-07-{day:02d} 08:00:00" for day in range(15, 22)]
 
 _CRM_CUSTOMERS = [
     {"customerId": "C-1001", "customerName": "北辰制造", "region": "华东", "accountHealth": "healthy", "annualValue": 128.5},
@@ -51,15 +49,140 @@ _ASSET_DEVICES = [
     {"assetCode": "A-006", "assetName": "除尘风机", "siteName": "西区园区", "lifecycleState": "idle", "utilizationRate": 14.6},
 ]
 
-_WATER_LEVELS = [
-    {"stationName": "进水泵房", "collectTime": "2026-07-15 08:00:00", "waterLevel": 2.31, "unit": "m"},
-    {"stationName": "进水泵房", "collectTime": "2026-07-16 08:00:00", "waterLevel": 2.42, "unit": "m"},
-    {"stationName": "进水泵房", "collectTime": "2026-07-17 08:00:00", "waterLevel": 2.38, "unit": "m"},
-    {"stationName": "进水泵房", "collectTime": "2026-07-18 08:00:00", "waterLevel": 2.55, "unit": "m"},
-    {"stationName": "进水泵房", "collectTime": "2026-07-19 08:00:00", "waterLevel": 2.61, "unit": "m"},
-    {"stationName": "进水泵房", "collectTime": "2026-07-20 08:00:00", "waterLevel": 2.47, "unit": "m"},
-    {"stationName": "进水泵房", "collectTime": "2026-07-21 08:00:00", "waterLevel": 2.52, "unit": "m"},
+_WATER_A_LEVELS = [
+    {"stationName": "进水泵房", "collectTime": time, "waterLevel": level, "unit": "m"}
+    for time, level in zip(_WATER_DATES, [2.31, 2.42, 2.38, 2.55, 2.61, 2.47, 2.52])
 ]
+_WATER_A_PUMPS = [
+    {"stationId": "A-PS-01", "stationName": "取水泵站", "pumpCount": 5, "runningPumpCount": 3, "status": "running"},
+    {"stationId": "A-PS-02", "stationName": "送水泵房", "pumpCount": 6, "runningPumpCount": 4, "status": "running"},
+    {"stationId": "A-PS-03", "stationName": "加压泵站", "pumpCount": 4, "runningPumpCount": 2, "status": "standby"},
+]
+_WATER_A_FLOWS = [
+    {"collectTime": time, "inletFlow": inlet, "outletFlow": outlet, "unit": "m3/h"}
+    for time, inlet, outlet in zip(
+        _WATER_DATES,
+        [1280, 1325, 1308, 1362, 1410, 1388, 1396],
+        [1218, 1261, 1247, 1295, 1342, 1321, 1328],
+    )
+]
+
+_WATER_B_LEVELS = [
+    {"site": "北区清水池", "sampledAt": time, "levelMeters": level, "capacityPercent": capacity}
+    for time, level, capacity in zip(
+        _WATER_DATES,
+        [3.82, 3.76, 3.91, 4.02, 3.95, 3.88, 3.97],
+        [73, 72, 75, 77, 76, 74, 76],
+    )
+]
+_WATER_B_PUMPS = [
+    {"code": "B-P01", "name": "东城加压站", "pumpTotal": 4, "pumpsOnline": 3, "serviceArea": "东城片区"},
+    {"code": "B-P02", "name": "高新加压站", "pumpTotal": 5, "pumpsOnline": 4, "serviceArea": "高新区"},
+    {"code": "B-P03", "name": "滨河加压站", "pumpTotal": 3, "pumpsOnline": 2, "serviceArea": "滨河片区"},
+    {"code": "B-P04", "name": "南城加压站", "pumpTotal": 4, "pumpsOnline": 2, "serviceArea": "南城片区"},
+]
+_WATER_B_QUALITY = [
+    {"sampledAt": time, "turbidityNTU": turbidity, "phValue": ph, "residualChlorineMgL": chlorine, "qualified": True}
+    for time, turbidity, ph, chlorine in zip(
+        _WATER_DATES,
+        [0.24, 0.22, 0.27, 0.25, 0.21, 0.23, 0.26],
+        [7.31, 7.28, 7.35, 7.33, 7.29, 7.32, 7.34],
+        [0.48, 0.45, 0.46, 0.50, 0.47, 0.49, 0.51],
+    )
+]
+
+_WATER_C_LEVELS = [
+    {"reservoir": "二期清水池", "timestamp": time, "level": level, "highLimit": 5.2, "lowLimit": 2.4}
+    for time, level in zip(_WATER_DATES, [4.18, 4.12, 4.25, 4.33, 4.28, 4.21, 4.30])
+]
+_WATER_C_FLOWS = [
+    {"timestamp": time, "rawWaterM3h": raw, "supplyWaterM3h": supply, "recoveryRate": recovery}
+    for time, raw, supply, recovery in zip(
+        _WATER_DATES,
+        [980, 1015, 1002, 1040, 1068, 1052, 1076],
+        [936, 968, 956, 993, 1019, 1004, 1027],
+        [95.5, 95.4, 95.4, 95.5, 95.4, 95.4, 95.4],
+    )
+]
+_WATER_C_ENERGY = [
+    {"station": "原水提升泵房", "meterTime": time, "electricityKwh": electricity, "specificEnergyKwhPerM3": specific}
+    for time, electricity, specific in zip(
+        _WATER_DATES,
+        [4120, 4215, 4188, 4306, 4372, 4328, 4395],
+        [0.184, 0.185, 0.184, 0.186, 0.185, 0.185, 0.186],
+    )
+]
+
+_WATER_D_PUMPS = [
+    {"pumpStationCode": "D-S01", "pumpStationName": "西郊一级站", "installedPumps": 6, "activePumps": 4, "frequencyHz": 42.5},
+    {"pumpStationCode": "D-S02", "pumpStationName": "新区二级站", "installedPumps": 5, "activePumps": 3, "frequencyHz": 39.8},
+    {"pumpStationCode": "D-S03", "pumpStationName": "机场加压站", "installedPumps": 4, "activePumps": 3, "frequencyHz": 45.2},
+]
+_WATER_D_PRESSURES = [
+    {"monitorPoint": "西郊主干管", "measuredAt": time, "pressureMpa": pressure, "targetMpa": 0.36}
+    for time, pressure in zip(_WATER_DATES, [0.35, 0.36, 0.34, 0.37, 0.36, 0.35, 0.36])
+]
+_WATER_D_ALARMS = [
+    {"alarmId": "D-AL-101", "alarmTime": "2026-07-18 03:12:00", "alarmType": "pressure_low", "severity": "warning", "status": "resolved"},
+    {"alarmId": "D-AL-102", "alarmTime": "2026-07-19 14:35:00", "alarmType": "pump_temperature", "severity": "warning", "status": "resolved"},
+    {"alarmId": "D-AL-103", "alarmTime": "2026-07-20 09:06:00", "alarmType": "frequency_converter", "severity": "critical", "status": "processing"},
+    {"alarmId": "D-AL-104", "alarmTime": "2026-07-21 06:48:00", "alarmType": "reservoir_level_high", "severity": "info", "status": "open"},
+]
+
+_WATER_PLANTS = {
+    "water": {
+        "id": "lab-water",
+        "name": "A 水厂运行监测系统",
+        "page": "/lab/water",
+        "username": "water_reader",
+        "password": "LabWater-2026!",
+        "token": "lab-water-token-2026",
+        "operations": {
+            "levels": {"label": "水位历史", "rows_path": "data.series", "rows": _WATER_A_LEVELS, "time_field": "collectTime"},
+            "pump-stations": {"label": "泵站清单", "rows_path": "data.pumpStations", "rows": _WATER_A_PUMPS},
+            "flows": {"label": "进出厂流量", "rows_path": "data.flowReadings", "rows": _WATER_A_FLOWS, "time_field": "collectTime"},
+        },
+    },
+    "water-b": {
+        "id": "lab-water-b",
+        "name": "B 水厂运行监测系统",
+        "page": "/lab/water-b",
+        "username": "water_b_reader",
+        "password": "LabWaterB-2026!",
+        "token": "lab-water-b-token-2026",
+        "operations": {
+            "levels": {"label": "清水池水位", "rows_path": "payload.levelHistory", "rows": _WATER_B_LEVELS, "time_field": "sampledAt"},
+            "pump-stations": {"label": "泵站数量", "rows_path": "payload.stations", "rows": _WATER_B_PUMPS},
+            "quality": {"label": "出厂水质", "rows_path": "payload.qualitySamples", "rows": _WATER_B_QUALITY, "time_field": "sampledAt"},
+        },
+    },
+    "water-c": {
+        "id": "lab-water-c",
+        "name": "C 水厂运行监测系统",
+        "page": "/lab/water-c",
+        "username": "water_c_reader",
+        "password": "LabWaterC-2026!",
+        "token": "lab-water-c-token-2026",
+        "operations": {
+            "reservoir-levels": {"label": "清水池液位", "rows_path": "result.reservoirLevels", "rows": _WATER_C_LEVELS, "time_field": "timestamp"},
+            "flows": {"label": "产供水流量", "rows_path": "result.flowSeries", "rows": _WATER_C_FLOWS, "time_field": "timestamp"},
+            "energy": {"label": "泵房能耗", "rows_path": "result.energyMeters", "rows": _WATER_C_ENERGY, "time_field": "meterTime"},
+        },
+    },
+    "water-d": {
+        "id": "lab-water-d",
+        "name": "D 水厂运行监测系统",
+        "page": "/lab/water-d",
+        "username": "water_d_reader",
+        "password": "LabWaterD-2026!",
+        "token": "lab-water-d-token-2026",
+        "operations": {
+            "pump-stations": {"label": "泵站设备", "rows_path": "items", "rows": _WATER_D_PUMPS},
+            "pressures": {"label": "管网压力", "rows_path": "data.pressureHistory", "rows": _WATER_D_PRESSURES, "time_field": "measuredAt"},
+            "alarms": {"label": "运行告警", "rows_path": "records", "rows": _WATER_D_ALARMS, "time_field": "alarmTime"},
+        },
+    },
+}
 
 
 def _page(items: list[Dict[str, Any]], page: int, page_size: int) -> tuple[list[Dict[str, Any]], int]:
@@ -76,7 +199,8 @@ class BusinessLab:
         self._lock = threading.Lock()
         self._logs: deque[Dict[str, Any]] = deque(maxlen=200)
         self._faults = {
-            "crm": "healthy", "inventory": "healthy", "assets": "healthy", "water": "healthy",
+            **{system: "healthy" for system in ("crm", "inventory", "assets")},
+            **{system: "healthy" for system in _WATER_PLANTS},
         }
 
     def _record(self, system: str, operation: str, status: int, auth_type: str) -> None:
@@ -123,11 +247,6 @@ class BusinessLab:
     @staticmethod
     def _api_key_ok(request: web.Request) -> bool:
         return hmac.compare_digest(str(request.headers.get("X-Lab-API-Key") or ""), _ASSETS_API_KEY)
-
-    @staticmethod
-    def _water_bearer_ok(request: web.Request) -> bool:
-        raw = str(request.headers.get("Authorization") or "")
-        return hmac.compare_digest(raw, f"Bearer {_WATER_TOKEN}")
 
     async def _crm(self, request: web.Request, operation: str) -> web.Response:
         fault = await self._fault_response("crm", operation, "basic")
@@ -217,49 +336,60 @@ class BusinessLab:
             return web.json_response({"result": {"devices": selected}, "meta": {"pageNo": page, "pageLimit": page_size, "recordTotal": total}})
         return web.json_response({"error": "not found"}, status=404)
 
-    async def _water(self, request: web.Request, operation: str) -> web.Response:
+    async def _water(self, request: web.Request, system: str, operation: str) -> web.Response:
+        plant = _WATER_PLANTS[system]
         if operation == "login" and request.method == "POST":
             try:
                 body = await request.json()
             except (ValueError, TypeError):
                 body = {}
-            valid = hmac.compare_digest(str(body.get("username") or ""), _WATER_USER)
-            valid = valid and hmac.compare_digest(str(body.get("password") or ""), _WATER_PASSWORD)
+            valid = hmac.compare_digest(str(body.get("username") or ""), plant["username"])
+            valid = valid and hmac.compare_digest(str(body.get("password") or ""), plant["password"])
             status = 200 if valid else 401
-            self._record("water", operation, status, "form-to-bearer")
+            self._record(system, operation, status, "form-to-bearer")
             if not valid:
                 return web.json_response({"error": "invalid water-system login"}, status=401)
-            return web.json_response({"access_token": _WATER_TOKEN, "token_type": "bearer"})
-        fault = await self._fault_response("water", operation, "bearer")
+            return web.json_response({"access_token": plant["token"], "token_type": "bearer"})
+        fault = await self._fault_response(system, operation, "bearer")
         if fault is not None:
             return fault
-        if not self._water_bearer_ok(request):
-            self._record("water", operation, 401, "bearer")
+        raw_authorization = str(request.headers.get("Authorization") or "")
+        if not hmac.compare_digest(raw_authorization, f"Bearer {plant['token']}"):
+            self._record(system, operation, 401, "bearer")
             return web.json_response({"error": "invalid water-system token"}, status=401)
-        if operation == "levels":
+        operation_config = plant["operations"].get(operation)
+        if operation_config is not None:
             start_time = str(request.query.get("startTime") or "")[:10]
             end_time = str(request.query.get("endTime") or "")[:10]
-            rows = [
-                item for item in _WATER_LEVELS
-                if (not start_time or item["collectTime"][:10] >= start_time)
-                and (not end_time or item["collectTime"][:10] <= end_time)
-            ]
+            time_field = operation_config.get("time_field")
+            rows = list(operation_config["rows"])
+            if time_field:
+                rows = [
+                    item for item in rows
+                    if (not start_time or str(item[time_field])[:10] >= start_time)
+                    and (not end_time or str(item[time_field])[:10] <= end_time)
+                ]
             page = int(request.query.get("page") or 1)
-            page_size = int(request.query.get("pageSize") or 50)
+            page_size = int(request.query.get("pageSize") or request.query.get("page_size") or 50)
             selected, total = _page(rows, page, page_size)
-            self._record("water", operation, 200, "bearer")
-            return web.json_response({
-                "data": {"series": selected},
-                "paging": {"page": page, "pageSize": page_size, "total": total},
-            })
+            payload: Dict[str, Any] = {}
+            target = payload
+            path_parts = str(operation_config["rows_path"]).split(".")
+            for path_part in path_parts[:-1]:
+                child: Dict[str, Any] = {}
+                target[path_part] = child
+                target = child
+            target[path_parts[-1]] = selected
+            payload["paging"] = {"page": page, "pageSize": page_size, "total": total}
+            self._record(system, operation, 200, "bearer")
+            return web.json_response(payload)
         return web.json_response({"error": "not found"}, status=404)
 
     def _control_summary(self) -> Dict[str, Any]:
         with self._lock:
             faults = dict(self._faults)
             log_count = len(self._logs)
-        return {
-            "systems": [
+        systems = [
                 {
                     "id": "lab-crm",
                     "name": "CRM 客户系统",
@@ -300,19 +430,28 @@ class BusinessLab:
                     "rowsPath": "result.devices",
                     "faultMode": faults["assets"],
                 },
+            ]
+        systems.extend({
+            "id": plant["id"],
+            "name": plant["name"],
+            "page": plant["page"],
+            "agentBaseUrl": f"http://127.0.0.1{plant['page']}",
+            "authType": "form",
+            "username": plant["username"],
+            "password": plant["password"],
+            "operations": [
                 {
-                    "id": "lab-water",
-                    "name": "A 水厂液位监测系统",
-                    "page": "/lab/water",
-                    "agentBaseUrl": "http://127.0.0.1/lab/water",
-                    "authType": "form",
-                    "username": _WATER_USER,
-                    "password": _WATER_PASSWORD,
-                    "operation": "auto-water-levels",
-                    "rowsPath": "data.series",
-                    "faultMode": faults["water"],
-                },
+                    "label": operation["label"],
+                    "path": f"/lab-api/{system}/{operation_name}",
+                    "rowsPath": operation["rows_path"],
+                }
+                for operation_name, operation in plant["operations"].items()
             ],
+            "rowsPath": next(iter(plant["operations"].values()))["rows_path"],
+            "faultMode": faults[system],
+        } for system, plant in _WATER_PLANTS.items())
+        return {
+            "systems": systems,
             "requestLogCount": log_count,
         }
 
@@ -335,7 +474,8 @@ class BusinessLab:
             with self._lock:
                 self._logs.clear()
                 self._faults = {
-                    "crm": "healthy", "inventory": "healthy", "assets": "healthy", "water": "healthy",
+                    **{system: "healthy" for system in ("crm", "inventory", "assets")},
+                    **{system: "healthy" for system in _WATER_PLANTS},
                 }
             return web.json_response({"reset": True})
         if operation == "fault" and request.method == "POST":
@@ -369,8 +509,8 @@ class BusinessLab:
                 return await self._inventory(request, operation)
             if system == "assets" and request.method == "GET":
                 return await self._assets(request, operation)
-            if system == "water" and request.method in {"GET", "POST"}:
-                return await self._water(request, operation)
+            if system in _WATER_PLANTS and request.method in {"GET", "POST"}:
+                return await self._water(request, system, operation)
             if system == "control":
                 return await self._control(request, operation, require_admin)
         except (TypeError, ValueError):
