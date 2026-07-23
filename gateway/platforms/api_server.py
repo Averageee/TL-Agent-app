@@ -1440,7 +1440,8 @@ class APIServerAdapter(BasePlatformAdapter):
                         "name": skill_name,
                         "display_name": str(workflow.get("name") or skill_name),
                         "description": str(workflow.get("description") or ""),
-                        "category": "业务工作流",
+                        "category": str(workflow.get("category_name") or "业务工作流"),
+                        "category_id": str(workflow.get("category_id") or "business-workflow"),
                         "version": "1.0.0",
                         "source": "business_workflow",
                         "workflow_id": str(workflow.get("id") or ""),
@@ -6533,6 +6534,7 @@ FETCH FIRST 10001 ROWS ONLY
             "name": str(body.get("name") or candidate.get("suggested_name") or "业务数据查询").strip(),
             "description": str(body.get("description") or "").strip(),
             "default_inputs": body.get("default_inputs") or candidate.get("default_inputs") or {},
+            "category_id": str(body.get("category_id") or "").strip(),
             "steps": steps,
         })
         if not result.get("success"):
@@ -6575,21 +6577,109 @@ FETCH FIRST 10001 ROWS ONLY
         if error is not None:
             return error
         workflow_id = str(request.match_info.get("workflow_id") or "").strip()
+        workflow_result = await self._run_business_system_action(user, {
+            "action": "list_workflows",
+        })
+        if not workflow_result.get("success"):
+            return web.json_response(workflow_result, status=400, headers={"Cache-Control": "no-store"})
+        workflow = next((
+            item for item in workflow_result.get("workflows") or []
+            if isinstance(item, dict) and str(item.get("id") or "") == workflow_id
+        ), None)
+        if workflow is None:
+            return web.json_response(
+                _openai_error("个人 Skill 不存在", code="workflow_not_found"),
+                status=404,
+            )
+        skill_name = str(workflow.get("skill_name") or "").strip()
+        installed = self._normalize_skill_name_list(
+            self._load_user_skills_store().get(user)
+        )
+        if skill_name and skill_name in installed:
+            return web.json_response(
+                _openai_error("请先卸载该个人 Skill，再执行删除", code="workflow_installed"),
+                status=409,
+            )
         result = await self._run_business_system_action(user, {
             "action": "delete_workflow",
             "workflow_id": workflow_id,
         })
         if not result.get("success"):
             return web.json_response(result, status=404, headers={"Cache-Control": "no-store"})
-        skill_name = str(result.get("skill_name") or "").strip()
         try:
-            installed = self._normalize_skill_name_list(
-                self._load_user_skills_store().get(user)
-            )
             self._set_user_skills(user, [name for name in installed if name != skill_name])
         except Exception:
             logger.exception("[api_server] removing deleted workflow skill failed user=%s", user)
         return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def _handle_update_business_workflow(self, request: "web.Request") -> "web.Response":
+        user, error = await self._business_system_request_user(request)
+        if error is not None:
+            return error
+        body, error = await self._read_json_body(request)
+        if error is not None:
+            return error
+        result = await self._run_business_system_action(user, {
+            "action": "set_workflow_category",
+            "workflow_id": str(request.match_info.get("workflow_id") or "").strip(),
+            "category_id": str(body.get("category_id") or "").strip(),
+        })
+        status = 200 if result.get("success") else 422
+        return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
+
+    async def _handle_list_business_workflow_categories(self, request: "web.Request") -> "web.Response":
+        user, error = await self._business_system_request_user(request)
+        if error is not None:
+            return error
+        result = await self._run_business_system_action(user, {
+            "action": "list_workflow_categories",
+        })
+        status = 200 if result.get("success") else 400
+        return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
+
+    async def _handle_create_business_workflow_category(self, request: "web.Request") -> "web.Response":
+        user, error = await self._business_system_request_user(request)
+        if error is not None:
+            return error
+        body, error = await self._read_json_body(request)
+        if error is not None:
+            return error
+        result = await self._run_business_system_action(user, {
+            "action": "create_workflow_category",
+            "name": str(body.get("name") or "").strip(),
+        })
+        status = 201 if result.get("success") else 422
+        return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
+
+    async def _handle_update_business_workflow_category(self, request: "web.Request") -> "web.Response":
+        user, error = await self._business_system_request_user(request)
+        if error is not None:
+            return error
+        body, error = await self._read_json_body(request)
+        if error is not None:
+            return error
+        result = await self._run_business_system_action(user, {
+            "action": "rename_workflow_category",
+            "category_id": str(request.match_info.get("category_id") or "").strip(),
+            "name": str(body.get("name") or "").strip(),
+        })
+        status = 200 if result.get("success") else 422
+        return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
+
+    async def _handle_delete_business_workflow_category(self, request: "web.Request") -> "web.Response":
+        user, error = await self._business_system_request_user(request)
+        if error is not None:
+            return error
+        result = await self._run_business_system_action(user, {
+            "action": "delete_workflow_category",
+            "category_id": str(request.match_info.get("category_id") or "").strip(),
+        })
+        if result.get("success"):
+            status = 200
+        else:
+            message = str(result.get("error") or "")
+            status = 409 if "不能删除" in message or "至少需要保留" in message else 422
+        return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
 
     async def _handle_business_lab(self, request: "web.Request") -> "web.Response":
         """Serve fixed fake systems used for connector acceptance testing."""
@@ -10577,6 +10667,26 @@ FETCH FIRST 10001 ROWS ONLY
             self._app.router.add_delete(
                 "/api/business-workflows/{workflow_id}",
                 self._handle_delete_business_workflow,
+            )
+            self._app.router.add_patch(
+                "/api/business-workflows/{workflow_id}",
+                self._handle_update_business_workflow,
+            )
+            self._app.router.add_get(
+                "/api/business-workflow-categories",
+                self._handle_list_business_workflow_categories,
+            )
+            self._app.router.add_post(
+                "/api/business-workflow-categories",
+                self._handle_create_business_workflow_category,
+            )
+            self._app.router.add_patch(
+                "/api/business-workflow-categories/{category_id}",
+                self._handle_update_business_workflow_category,
+            )
+            self._app.router.add_delete(
+                "/api/business-workflow-categories/{category_id}",
+                self._handle_delete_business_workflow_category,
             )
             self._app.router.add_route("*", "/lab-api/{tail:.*}", self._handle_business_lab)
             self._app.router.add_post("/api/attachment-uploads", self._handle_init_attachment_upload)

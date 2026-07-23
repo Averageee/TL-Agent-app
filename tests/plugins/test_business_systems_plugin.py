@@ -160,6 +160,7 @@ def test_models_round_trip_without_secret_fields():
         id="cross-system-summary",
         name="Cross-system summary",
         instructions_markdown="# Cross-system summary\n\nReadable instructions.",
+        category_id="category-analysis",
         steps=(
             plugin.WorkflowStep(
                 system_id="system-a",
@@ -191,10 +192,86 @@ def test_models_round_trip_without_secret_fields():
 
     assert "password" not in serialized
     assert restored.workflow_recipes[0].instructions_markdown.startswith("# Cross-system summary")
+    assert restored.workflow_recipes[0].category_id == "category-analysis"
     assert "access_token" not in serialized
     assert restored.connector_type == "rest_json"
     assert restored.operation_catalog.get("listRecords").path == "/records"
     assert restored.workflow_recipes[0].steps[0].parameter_bindings == {"date": "{{date}}"}
+
+
+def test_workflow_categories_are_user_scoped_and_protect_non_empty_categories(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    plugin = _load_plugin()
+    tokens = set_session_vars(user_id="u1001")
+    try:
+        initial = _call(plugin, action="list_workflow_categories")
+        assert initial == {
+            "success": True,
+            "categories": [{
+                "id": "business-workflow",
+                "name": "业务工作流",
+                "skill_count": 0,
+                "is_default": True,
+            }],
+            "default_category_id": "business-workflow",
+        }
+
+        created = _call(plugin, action="create_workflow_category", name="液位分析")
+        category = next(item for item in created["categories"] if item["name"] == "液位分析")
+        renamed = _call(
+            plugin,
+            action="rename_workflow_category",
+            category_id=category["id"],
+            name="水位分析",
+        )
+        assert next(item for item in renamed["categories"] if item["id"] == category["id"])["name"] == "水位分析"
+
+        plugin._save_user_workflows("u1001", {
+            "workflow-level": plugin.WorkflowRecipe(
+                id="workflow-level",
+                name="四水厂水位汇总",
+                category_id=category["id"],
+            ),
+        })
+        categorized = _call(plugin, action="list_workflow_categories")
+        assert next(item for item in categorized["categories"] if item["id"] == category["id"])["skill_count"] == 1
+        blocked = _call(plugin, action="delete_workflow_category", category_id=category["id"])
+        assert blocked["success"] is False
+        assert "1 个技能" in blocked["error"]
+
+        moved = _call(
+            plugin,
+            action="set_workflow_category",
+            workflow_id="workflow-level",
+            category_id="business-workflow",
+        )
+        assert moved["success"] is True
+        assert moved["workflow"]["category_id"] == "business-workflow"
+    finally:
+        clear_session_vars(tokens)
+
+    other_tokens = set_session_vars(user_id="u1002")
+    try:
+        other = _call(plugin, action="list_workflow_categories")
+        assert [item["name"] for item in other["categories"]] == ["业务工作流"]
+    finally:
+        clear_session_vars(other_tokens)
+
+    tokens = set_session_vars(user_id="u1001")
+    try:
+        deleted = _call(plugin, action="delete_workflow_category", category_id=category["id"])
+        assert deleted["success"] is True
+        removed_workflow = _call(plugin, action="delete_workflow", workflow_id="workflow-level")
+        assert removed_workflow["success"] is True
+        last_category = _call(
+            plugin,
+            action="delete_workflow_category",
+            category_id="business-workflow",
+        )
+        assert last_category["success"] is False
+        assert "至少需要保留" in last_category["error"]
+    finally:
+        clear_session_vars(tokens)
 
 
 def test_legacy_profile_migrates_when_saved(tmp_path, monkeypatch):

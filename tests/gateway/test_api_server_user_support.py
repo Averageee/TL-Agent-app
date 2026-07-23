@@ -106,6 +106,26 @@ def _make_app(adapter: APIServerAdapter) -> web.Application:
         "/api/business-workflows/{workflow_id}",
         adapter._handle_delete_business_workflow,
     )
+    app.router.add_patch(
+        "/api/business-workflows/{workflow_id}",
+        adapter._handle_update_business_workflow,
+    )
+    app.router.add_get(
+        "/api/business-workflow-categories",
+        adapter._handle_list_business_workflow_categories,
+    )
+    app.router.add_post(
+        "/api/business-workflow-categories",
+        adapter._handle_create_business_workflow_category,
+    )
+    app.router.add_patch(
+        "/api/business-workflow-categories/{category_id}",
+        adapter._handle_update_business_workflow_category,
+    )
+    app.router.add_delete(
+        "/api/business-workflow-categories/{category_id}",
+        adapter._handle_delete_business_workflow_category,
+    )
     return app
 
 
@@ -293,6 +313,7 @@ async def test_completed_business_run_saves_and_installs_owned_workflow_skill(
                 json={
                     "run_id": "run-owned",
                     "name": "四水厂液位汇总",
+                    "category_id": "category-operations",
                     "default_inputs": {"days": 30, "output": "table"},
                 },
             )
@@ -306,9 +327,128 @@ async def test_completed_business_run_saves_and_installs_owned_workflow_skill(
     assert forbidden.status == 401
     assert calls[0][0] == "u1001"
     assert calls[0][1]["action"] == "save_workflow"
+    assert calls[0][1]["category_id"] == "category-operations"
     assert calls[0][1]["default_inputs"]["days"] == 30
     assert json.loads(skills_path.read_text(encoding="utf-8")) == {
         "u1001": ["business-workflow-owned"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_owned_workflow_must_be_uninstalled_before_delete(adapter, tmp_path, monkeypatch):
+    skills_path = tmp_path / "web_user_skills.json"
+    skills_path.write_text(
+        json.dumps({"u1001": ["business-workflow-owned"]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(adapter, "_web_user_skills_path", lambda: skills_path)
+    calls = []
+
+    async def dispatch(user, args):
+        calls.append((user, args))
+        if args["action"] == "list_workflows":
+            return {
+                "success": True,
+                "workflows": [{
+                    "id": "workflow-owned",
+                    "skill_name": "business-workflow-owned",
+                }],
+            }
+        return {
+            "success": True,
+            "deleted": "workflow-owned",
+            "skill_name": "business-workflow-owned",
+        }
+
+    with patch.object(adapter, "_run_business_system_action", new=AsyncMock(side_effect=dispatch)):
+        async with TestClient(TestServer(_make_app(adapter))) as client:
+            installed_response = await client.delete(
+                "/api/business-workflows/workflow-owned",
+                headers=_headers(adapter, "u1001"),
+            )
+            installed_body = await installed_response.json()
+            adapter._set_user_skills("u1001", [])
+            deleted_response = await client.delete(
+                "/api/business-workflows/workflow-owned",
+                headers=_headers(adapter, "u1001"),
+            )
+
+    assert installed_response.status == 409
+    assert installed_body["error"]["code"] == "workflow_installed"
+    assert deleted_response.status == 200
+    assert [args["action"] for _user, args in calls] == [
+        "list_workflows", "list_workflows", "delete_workflow",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_business_workflow_category_api_uses_current_user(adapter):
+    calls = []
+
+    async def dispatch(user, args):
+        calls.append((user, args))
+        if args["action"] == "delete_workflow_category" and args["category_id"] == "category-used":
+            return {"success": False, "error": "该分类下还有 2 个技能，不能删除分类"}
+        return {
+            "success": True,
+            "categories": [{
+                "id": args.get("category_id") or "business-workflow",
+                "name": args.get("name") or "业务工作流",
+                "skill_count": 0,
+            }],
+            "default_category_id": "business-workflow",
+            "workflow": {"id": args.get("workflow_id"), "category_id": args.get("category_id")},
+        }
+
+    with patch.object(adapter, "_run_business_system_action", new=AsyncMock(side_effect=dispatch)):
+        async with TestClient(TestServer(_make_app(adapter))) as client:
+            headers = _headers(adapter, "u1001")
+            listed = await client.get("/api/business-workflow-categories", headers=headers)
+            created = await client.post(
+                "/api/business-workflow-categories",
+                headers=headers,
+                json={"name": "液位分析"},
+            )
+            renamed = await client.patch(
+                "/api/business-workflow-categories/category-level",
+                headers=headers,
+                json={"name": "水位分析"},
+            )
+            moved = await client.patch(
+                "/api/business-workflows/workflow-owned",
+                headers=headers,
+                json={"category_id": "category-level"},
+            )
+            blocked = await client.delete(
+                "/api/business-workflow-categories/category-used",
+                headers=headers,
+            )
+            deleted = await client.delete(
+                "/api/business-workflow-categories/category-level",
+                headers=headers,
+            )
+
+    assert [listed.status, created.status, renamed.status, moved.status, blocked.status, deleted.status] == [
+        200, 201, 200, 200, 409, 200,
+    ]
+    assert all(user == "u1001" for user, _args in calls)
+    assert [args["action"] for _user, args in calls] == [
+        "list_workflow_categories",
+        "create_workflow_category",
+        "rename_workflow_category",
+        "set_workflow_category",
+        "delete_workflow_category",
+        "delete_workflow_category",
+    ]
+    assert calls[2][1] == {
+        "action": "rename_workflow_category",
+        "category_id": "category-level",
+        "name": "水位分析",
+    }
+    assert calls[3][1] == {
+        "action": "set_workflow_category",
+        "workflow_id": "workflow-owned",
+        "category_id": "category-level",
     }
 
 

@@ -6,8 +6,9 @@
 - `auto_query` 和 `call_operation` 均生成可重放步骤；探索失败可由同系统后续成功恢复，残缺多系统流程返回明确原因。
 - 临时候选只在内存保留 30 分钟，每用户最多 3 个，不保存参数值、查询结果或接口响应；保存后的 WorkflowRecipe 才进入用户级 `business_workflows.json`。
 - 个人 Skill 同时生成无密 `instructions_markdown`；“我的技能”和顶部已安装中的个人卡片可点击查看说明并填写运行参数，旧 Skill 动态生成兼容说明。
-- 生产 `py_compile` 和后端专项测试 56 项通过；前端唯一一次构建通过（617 模块，资源 `index-DR-w6VDv.js` / `index-DR3lYx8_.css` / `answerChartRuntime-CvBwvmlO.js`）。
+- 生产 `py_compile` 和后端专项测试通过；删除交互补充后的前端唯一一次构建通过（617 模块，最终资源 `index-DDopoAI6.js` / `index-7Ld1cmlI.css` / `answerChartRuntime-CvBwvmlO.js`）。
 - 前后端源码、测试、运行时插件和前端资源已部署，gateway 本轮只重启一次；nginx 未修改或 reload，未产生非 Git backup。
+- 个人 Skill 删除采用“先卸载、后删除”：已安装卡片只显示“卸载”，未安装后才在“我的技能”卡片右侧显示删除图标和“安装”；后端同步用 `409 workflow_installed` 阻止绕过前端删除已安装 WorkflowRecipe。
 
 ## 2026-07-22：个人 Skill 生成链路修复（✅ 已部署）
 
@@ -1147,3 +1148,17 @@ WorkBuddy 式「专家」= **配置模板**（非常驻 Agent，运行时按配�
 - 后端已重启一次，前端最终资源为 `index-CiSnAtc6.js` / `index-SUGYPifl.css`；nginx 未修改或 reload。
 - 最终 gateway/nginx active，PID `3157222`、`NRestarts=0` 且重启后无 error；首页、健康接口、四厂页面和新资源均正常。生产浏览器实际查询 D 水厂月度水位返回 30 条。
 - 详见前后端 `docs/releases/2026-07-22-四水厂月度水位数据-v1.zh-CN.md`。
+
+---
+
+# 2026-07-23 个人 Skill 分类管理
+
+- 个人业务工作流分类提升为按工号隔离的运行期对象，使用稳定 `category_id`；旧 Skill 自动归入“业务工作流”，分类改名不重写 WorkflowRecipe。
+- “我的技能”分类标签末尾使用独立“+”入口，分类弹窗支持新增、改名、删除和数量提示；非空分类及最后一个分类禁止删除。
+- 保存 Skill 时可选择分类，既有个人 Skill 可在详情参数弹窗中调整所属分类。
+- 技能市场继续使用后台全局分类；后台默认“全部领域”时点击“分类”会自动进入“通用能力”，不再表现为无响应。
+- 新增个人分类 CRUD 与 Workflow 分类迁移接口，接口只使用当前登录用户身份。
+- 生产 venv `py_compile` 和专项测试通过（`34 passed`）；前端唯一一次构建通过（617 模块），资源为 `index-Bg4RcPYN.js` / `index-DfX_CIRb.css` / `answerChartRuntime-CvBwvmlO.js`。
+- 后端源码、测试、运行时插件和前端资源已部署，gateway 只重启一次，nginx 未修改或 reload；未预写真实用户分类数据，未产生非 Git backup。
+- 生产浏览器确认新哈希资源生效、1280px 页面无横向溢出且控制台为空；受无登录会话和浏览器视口能力限制，未完成登录后分类弹窗的真实移动端交互验收。
+- 详见前后端 `docs/releases/2026-07-23-用户级业务工作流Skill稳定生成-v2.zh-CN.md`。

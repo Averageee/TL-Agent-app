@@ -36,10 +36,13 @@ from .models import (
 logger = logging.getLogger("plugins.business-systems")
 _STORE_LOCK = threading.Lock()
 _WORKFLOW_STORE_LOCK = threading.Lock()
+_WORKFLOW_CATEGORY_STORE_LOCK = threading.Lock()
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _OPERATION_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
 _HEADER_RE = re.compile(r"^[A-Za-z0-9-]{1,80}$")
 _WORKFLOW_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
+_WORKFLOW_CATEGORY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_DEFAULT_WORKFLOW_CATEGORY_ID = "business-workflow"
 
 
 def _current_user() -> str:
@@ -177,6 +180,152 @@ def _save_user_workflows(user: str, workflows: Dict[str, WorkflowRecipe]) -> Non
             for workflow_id, workflow in workflows.items()
         }
         _write_workflow_store(store)
+
+
+def _workflow_category_store_path() -> Path:
+    return get_hermes_home() / "business_workflow_categories.json"
+
+
+def _read_workflow_category_store() -> Dict[str, Any]:
+    path = _workflow_category_store_path()
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, json.JSONDecodeError):
+        logger.warning("Could not read business workflow category store", exc_info=True)
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _write_workflow_category_store(store: Dict[str, Any]) -> None:
+    path = _workflow_category_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(store, ensure_ascii=False), encoding="utf-8")
+    temp.replace(path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _normalize_workflow_category_state(raw: Any) -> Dict[str, Any]:
+    value = raw if isinstance(raw, dict) else {}
+    categories = []
+    seen_ids = set()
+    seen_names = set()
+    for item in value.get("categories") or []:
+        if not isinstance(item, dict):
+            continue
+        category_id = str(item.get("id") or "").strip()
+        name = " ".join(str(item.get("name") or "").split())
+        if (
+            not _WORKFLOW_CATEGORY_ID_RE.fullmatch(category_id)
+            or not name
+            or len(name) > 32
+            or category_id in seen_ids
+            or name.casefold() in seen_names
+        ):
+            continue
+        categories.append({"id": category_id, "name": name})
+        seen_ids.add(category_id)
+        seen_names.add(name.casefold())
+    if not categories:
+        categories = [{"id": _DEFAULT_WORKFLOW_CATEGORY_ID, "name": "业务工作流"}]
+    default_id = str(value.get("default_category_id") or "").strip()
+    if default_id not in {item["id"] for item in categories}:
+        default_id = categories[0]["id"]
+    return {"categories": categories[:100], "default_category_id": default_id}
+
+
+def _user_workflow_category_state(user: str) -> Dict[str, Any]:
+    return _normalize_workflow_category_state(_read_workflow_category_store().get(user))
+
+
+def _save_user_workflow_category_state(user: str, state: Dict[str, Any]) -> Dict[str, Any]:
+    normalized = _normalize_workflow_category_state(state)
+    with _WORKFLOW_CATEGORY_STORE_LOCK:
+        store = _read_workflow_category_store()
+        store[user] = normalized
+        _write_workflow_category_store(store)
+    return normalized
+
+
+def _workflow_category_name(state: Dict[str, Any], category_id: str) -> str:
+    return next((
+        item["name"] for item in state["categories"] if item["id"] == category_id
+    ), state["categories"][0]["name"])
+
+
+def _workflow_categories_public(user: str) -> Dict[str, Any]:
+    state = _user_workflow_category_state(user)
+    counts: Dict[str, int] = {}
+    for workflow in _user_workflows(user).values():
+        category_id = workflow.category_id
+        if category_id not in {item["id"] for item in state["categories"]}:
+            category_id = state["default_category_id"]
+        counts[category_id] = counts.get(category_id, 0) + 1
+    return {
+        "categories": [{
+            **item,
+            "skill_count": counts.get(item["id"], 0),
+            "is_default": item["id"] == state["default_category_id"],
+        } for item in state["categories"]],
+        "default_category_id": state["default_category_id"],
+    }
+
+
+def _validate_workflow_category_name(raw: Any) -> str:
+    name = " ".join(str(raw or "").split())
+    if not name or len(name) > 32 or re.search(r"[\\/]|\.\.", name):
+        raise ValueError("category name is required, at most 32 characters, and cannot contain path separators")
+    return name
+
+
+def _create_workflow_category(args: Dict[str, Any], user: str) -> Dict[str, Any]:
+    name = _validate_workflow_category_name(args.get("name"))
+    state = _user_workflow_category_state(user)
+    if any(item["name"].casefold() == name.casefold() for item in state["categories"]):
+        raise ValueError("workflow category already exists")
+    seed = f"{user}:{name}:{datetime.now().astimezone().isoformat()}"
+    category_id = f"category-{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:16]}"
+    state["categories"].append({"id": category_id, "name": name})
+    _save_user_workflow_category_state(user, state)
+    return _workflow_categories_public(user)
+
+
+def _rename_workflow_category(args: Dict[str, Any], user: str) -> Dict[str, Any]:
+    category_id = str(args.get("category_id") or "").strip()
+    name = _validate_workflow_category_name(args.get("name"))
+    state = _user_workflow_category_state(user)
+    category = next((item for item in state["categories"] if item["id"] == category_id), None)
+    if category is None:
+        raise ValueError("workflow category not found")
+    if any(
+        item["id"] != category_id and item["name"].casefold() == name.casefold()
+        for item in state["categories"]
+    ):
+        raise ValueError("workflow category already exists")
+    category["name"] = name
+    _save_user_workflow_category_state(user, state)
+    return _workflow_categories_public(user)
+
+
+def _delete_workflow_category(args: Dict[str, Any], user: str) -> Dict[str, Any]:
+    category_id = str(args.get("category_id") or "").strip()
+    state = _user_workflow_category_state(user)
+    category = next((item for item in state["categories"] if item["id"] == category_id), None)
+    if category is None:
+        raise ValueError("workflow category not found")
+    count = sum(1 for workflow in _user_workflows(user).values() if workflow.category_id == category_id)
+    if count:
+        raise RuntimeError(f"该分类下还有 {count} 个技能，不能删除分类")
+    if len(state["categories"]) == 1:
+        raise RuntimeError("至少需要保留一个个人 Skill 分类")
+    state["categories"] = [item for item in state["categories"] if item["id"] != category_id]
+    if state["default_category_id"] == category_id:
+        state["default_category_id"] = state["categories"][0]["id"]
+    _save_user_workflow_category_state(user, state)
+    return _workflow_categories_public(user)
 
 
 def _credential_ref(user: str, system_id: str) -> str:
@@ -757,7 +906,16 @@ def _auto_query(args: Dict[str, Any], user: str) -> Dict[str, Any]:
     }
 
 
-def _workflow_public(workflow: WorkflowRecipe) -> Dict[str, Any]:
+def _workflow_public(
+    workflow: WorkflowRecipe,
+    user: str,
+    category_state: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
+    category_state = category_state or _user_workflow_category_state(user)
+    valid_category_ids = {item["id"] for item in category_state["categories"]}
+    category_id = workflow.category_id
+    if category_id not in valid_category_ids:
+        category_id = category_state["default_category_id"]
     systems = []
     for step in workflow.steps:
         item = {"id": step.system_id, "name": step.system_name or step.system_id}
@@ -769,6 +927,8 @@ def _workflow_public(workflow: WorkflowRecipe) -> Dict[str, Any]:
         "skill_name": workflow.skill_name,
         "description": workflow.description,
         "instructions_markdown": workflow.instructions_markdown or _workflow_instructions(workflow),
+        "category_id": category_id,
+        "category_name": _workflow_category_name(category_state, category_id),
         "input_schema": [dict(item) for item in workflow.inputs],
         "output_format": workflow.output_format,
         "step_count": len(workflow.steps),
@@ -891,6 +1051,10 @@ def _save_workflow(args: Dict[str, Any], user: str) -> Dict[str, Any]:
     output = str(defaults.get("output") or args.get("output_format") or "table").strip()
     if output not in {"table", "xlsx"}:
         raise ValueError("output must be table or xlsx")
+    category_state = _user_workflow_category_state(user)
+    category_id = str(args.get("category_id") or category_state["default_category_id"]).strip()
+    if category_id not in {item["id"] for item in category_state["categories"]}:
+        raise ValueError("workflow category not found")
 
     fingerprint = _workflow_fingerprint(steps)
     workflows = _user_workflows(user)
@@ -906,6 +1070,7 @@ def _save_workflow(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         name=name,
         skill_name=skill_name,
         description=description or f"按已验证步骤查询 {len(steps)} 个业务系统并汇总结果。",
+        category_id=category_id,
         steps=steps,
         inputs=(
             {
@@ -935,7 +1100,7 @@ def _save_workflow(args: Dict[str, Any], user: str) -> Dict[str, Any]:
     workflows[workflow.id] = workflow
     _save_user_workflows(user, workflows)
     return {
-        "workflow": _workflow_public(workflow),
+        "workflow": _workflow_public(workflow, user, category_state),
         "updated": existing is not None,
         "skill": {
             "name": workflow.skill_name,
@@ -954,6 +1119,26 @@ def _delete_workflow(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         raise ValueError("business workflow not found")
     _save_user_workflows(user, workflows)
     return {"deleted": workflow_id, "skill_name": workflow.skill_name}
+
+
+def _set_workflow_category(args: Dict[str, Any], user: str) -> Dict[str, Any]:
+    workflow_id = str(args.get("workflow_id") or "").strip()
+    category_id = str(args.get("category_id") or "").strip()
+    workflows = _user_workflows(user)
+    workflow = workflows.get(workflow_id)
+    if workflow is None:
+        raise ValueError("business workflow not found")
+    category_state = _user_workflow_category_state(user)
+    if category_id not in {item["id"] for item in category_state["categories"]}:
+        raise ValueError("workflow category not found")
+    workflow = replace(
+        workflow,
+        category_id=category_id,
+        updated_at=datetime.now().astimezone().isoformat(),
+    )
+    workflows[workflow_id] = workflow
+    _save_user_workflows(user, workflows)
+    return {"workflow": _workflow_public(workflow, user, category_state)}
 
 
 def _validate_workflow_inputs(
@@ -1086,7 +1271,7 @@ def _run_workflow(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         raise ValueError("all workflow steps failed")
 
     result = {
-        "workflow": _workflow_public(workflow),
+        "workflow": _workflow_public(workflow, user),
         "inputs": inputs,
         "count": len(rows),
         "truncated": truncated,
@@ -1159,9 +1344,10 @@ def _handle(args: Dict[str, Any], **_kwargs) -> str:
         elif action == "auto_query":
             result = _auto_query(args, user)
         elif action == "list_workflows":
+            category_state = _user_workflow_category_state(user)
             result = {
                 "workflows": [
-                    _workflow_public(item)
+                    _workflow_public(item, user, category_state)
                     for item in _user_workflows(user).values()
                 ],
             }
@@ -1169,6 +1355,16 @@ def _handle(args: Dict[str, Any], **_kwargs) -> str:
             result = _save_workflow(args, user)
         elif action == "delete_workflow":
             result = _delete_workflow(args, user)
+        elif action == "set_workflow_category":
+            result = _set_workflow_category(args, user)
+        elif action == "list_workflow_categories":
+            result = _workflow_categories_public(user)
+        elif action == "create_workflow_category":
+            result = _create_workflow_category(args, user)
+        elif action == "rename_workflow_category":
+            result = _rename_workflow_category(args, user)
+        elif action == "delete_workflow_category":
+            result = _delete_workflow_category(args, user)
         elif action == "run_workflow":
             result = _run_workflow(args, user)
         elif action == "export_xlsx":
