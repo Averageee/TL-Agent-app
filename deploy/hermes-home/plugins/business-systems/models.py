@@ -207,6 +207,7 @@ class WorkflowRecipe:
     name: str
     skill_name: str = ""
     description: str = ""
+    instructions_markdown: str = ""
     steps: tuple[WorkflowStep, ...] = ()
     inputs: tuple[Dict[str, Any], ...] = ()
     output_format: str = "xlsx"
@@ -221,6 +222,7 @@ class WorkflowRecipe:
             "name": self.name,
             "skill_name": self.skill_name,
             "description": self.description,
+            "instructions_markdown": self.instructions_markdown,
             "steps": [item.to_dict() for item in self.steps],
             "inputs": [dict(item) for item in self.inputs],
             "output_format": self.output_format,
@@ -270,6 +272,7 @@ class WorkflowRecipe:
             name=name[:120],
             skill_name=str(value.get("skill_name") or f"business-workflow-{recipe_id}")[:96],
             description=str(value.get("description") or "")[:500],
+            instructions_markdown=str(value.get("instructions_markdown") or "")[:20000],
             steps=tuple(steps[:100]),
             inputs=tuple(inputs[:40]),
             output_format=str(value.get("output_format") or "xlsx")[:32],

@@ -1,5 +1,6 @@
 """Tests for per-user UI preferences and web feedback endpoints."""
 
+import asyncio
 import json
 import sqlite3
 import time
@@ -10,9 +11,23 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.config import PlatformConfig
-from gateway.platforms.api_server import APIServerAdapter, cors_middleware
+from gateway.platforms.api_server import (
+    APIServerAdapter,
+    _business_workflow_suggested_name,
+    cors_middleware,
+)
 
 TEST_API_KEY = "test-api-key"
+
+
+def test_business_workflow_suggested_name_is_concise_chinese_summary():
+    systems = [
+        {"id": f"plant-{letter.lower()}", "name": f"{letter}水厂"}
+        for letter in "ABCD"
+    ]
+    steps = [{"query": "查询所有水位和液位数据"}]
+
+    assert _business_workflow_suggested_name(systems, steps) == "四水厂水位汇总"
 
 
 def _headers(
@@ -295,6 +310,83 @@ async def test_completed_business_run_saves_and_installs_owned_workflow_skill(
     assert json.loads(skills_path.read_text(encoding="utf-8")) == {
         "u1001": ["business-workflow-owned"],
     }
+
+
+@pytest.mark.asyncio
+async def test_business_workflow_candidate_recovers_from_exploration_failure(adapter):
+    run_id = "run-capture"
+    adapter._run_statuses[run_id] = {
+        "run_id": run_id,
+        "status": "running",
+        "owner": "u1001",
+        "workflow_capture_requested": True,
+    }
+    callback = adapter._make_run_event_callback(run_id, asyncio.get_running_loop())
+
+    callback(
+        "tool.started",
+        tool_name="business_system",
+        args={"action": "call_operation", "system_id": "plant-a", "operation_id": "levels"},
+    )
+    callback(
+        "tool.completed",
+        tool_name="business_system",
+        result=json.dumps({"success": False, "error": "temporary failure"}),
+        is_error=False,
+    )
+    failed = adapter._run_statuses[run_id]["business_workflow_candidate"]
+    assert failed["eligible"] is False
+    assert failed["capture_requested"] is True
+
+    callback(
+        "tool.started",
+        tool_name="business_system",
+        args={"action": "call_operation", "system_id": "plant-a", "operation_id": "levels"},
+    )
+    callback(
+        "tool.completed",
+        tool_name="business_system",
+        result=json.dumps({
+            "success": True,
+            "workflow_step": {
+                "system_id": "plant-a",
+                "system_name": "A水厂",
+                "operation_id": "levels",
+                "query": "查询近7天水位",
+                "parameter_bindings": {},
+                "field_mapping": {},
+            },
+        }, ensure_ascii=False),
+        is_error=False,
+    )
+    recovered = adapter._run_statuses[run_id]["business_workflow_candidate"]
+    assert recovered["eligible"] is True
+    assert recovered["suggested_name"] == "A水厂水位查询"
+    assert recovered["expires_at"] > recovered["captured_at"]
+    assert adapter._run_statuses[run_id]["business_workflow_failed_systems"] == []
+
+
+def test_business_workflow_candidates_are_capped_per_user(adapter):
+    for index in range(4):
+        adapter._run_statuses[f"run-{index}"] = {
+            "owner": "u1001",
+            "updated_at": index,
+            "business_workflow_candidate": {"captured_at": index, "eligible": True},
+            "business_workflow_steps": [{"system_id": f"plant-{index}"}],
+        }
+    adapter._run_statuses["run-other"] = {
+        "owner": "u1002",
+        "business_workflow_candidate": {"captured_at": 0, "eligible": True},
+    }
+
+    adapter._prune_business_workflow_candidates("u1001")
+
+    retained = [
+        run_id for run_id, status in adapter._run_statuses.items()
+        if status.get("owner") == "u1001" and status.get("business_workflow_candidate")
+    ]
+    assert set(retained) == {"run-1", "run-2", "run-3"}
+    assert adapter._run_statuses["run-other"]["business_workflow_candidate"]
 
 
 @pytest.mark.asyncio

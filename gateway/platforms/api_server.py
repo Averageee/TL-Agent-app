@@ -210,6 +210,39 @@ def _normalize_chat_content(
         return ""
 
 
+def _business_workflow_suggested_name(
+    systems: List[Dict[str, Any]],
+    steps: List[Dict[str, Any]],
+) -> str:
+    """Build a concise Chinese name from verified systems and queries."""
+    query = " ".join(str(item.get("query") or "") for item in steps)
+    metric = "业务数据"
+    for label, pattern in (
+        ("水位", r"水位|液位|池位"),
+        ("流量", r"流量|流速"),
+        ("水质", r"水质|COD|氨氮|总磷|总氮|pH"),
+        ("能耗", r"能耗|电耗|用电"),
+        ("压力", r"压力|压强"),
+        ("告警", r"告警|报警|异常"),
+        ("泵站运行", r"泵站|水泵|启停"),
+    ):
+        if re.search(pattern, query, re.IGNORECASE):
+            metric = label
+            break
+
+    names = [str(item.get("name") or item.get("id") or "").strip() for item in systems]
+    names = [name for name in names if name]
+    if len(names) == 1:
+        return f"{names[0]}{metric}查询"[:120]
+    if names and all("水厂" in name for name in names):
+        count_name = {
+            2: "两", 3: "三", 4: "四", 5: "五", 6: "六",
+            7: "七", 8: "八", 9: "九", 10: "十",
+        }.get(len(names), "多")
+        return f"{count_name}水厂{metric}汇总"
+    return f"多系统{metric}汇总"
+
+
 # Content part type aliases used by the OpenAI Chat Completions and Responses
 # APIs.  We accept both spellings on input and emit a single canonical internal
 # shape (``{"type": "text", ...}`` / ``{"type": "image_url", ...}``) that the
@@ -1092,7 +1125,12 @@ class APIServerAdapter(BasePlatformAdapter):
             "围栏内只能输出严格 JSON，不要写注释、JavaScript 函数或 ECharts 原生 option；最多 100 个分类、8 个系列，"
             "饼图最多 24 项。用户明确要求不使用图表时，以用户要求为准。"
         )
-        identity = language_rules + "\n\n" + format_rules + "\n\n" + chart_rules + "\n\n" + (
+        workflow_rules = (
+            "【个人业务 Skill 规则】\n"
+            "当前网页用户要求把业务系统查询生成、保存或总结为 Skill 时，不得调用 skill_manage 创建全局磁盘 Skill。"
+            "应先通过 business_system 完成只读查询；平台会根据已验证步骤生成用户级工作流候选，并由前台让用户确认中文名称和参数后保存。"
+        )
+        identity = language_rules + "\n\n" + format_rules + "\n\n" + chart_rules + "\n\n" + workflow_rules + "\n\n" + (
             "身份要求：你是 TL-Agent，由清洛数字开发的水务 Agent。"
             "当用户问“你是谁”、产品名称、开发方或用途时，必须明确回答："
             "我是 TL-Agent，是由清洛数字开发的水务 Agent。"
@@ -1128,6 +1166,7 @@ class APIServerAdapter(BasePlatformAdapter):
         gateway_session_key: Optional[str] = None,
         toolsets: Optional[List[str]] = None,
         model_override: Optional[Dict[str, Any]] = None,
+        disable_skill_management: bool = False,
     ) -> Any:
         """
         Create an AIAgent instance using the gateway's runtime config.
@@ -1196,6 +1235,7 @@ class APIServerAdapter(BasePlatformAdapter):
             verbose_logging=False,
             ephemeral_system_prompt=self._tl_agent_identity_prompt(ephemeral_system_prompt),
             enabled_toolsets=enabled_toolsets,
+            disabled_toolsets=["skills"] if disable_skill_management else None,
             session_id=session_id,
             platform="api_server",
             stream_delta_callback=stream_delta_callback,
@@ -1405,6 +1445,7 @@ class APIServerAdapter(BasePlatformAdapter):
                         "source": "business_workflow",
                         "workflow_id": str(workflow.get("id") or ""),
                         "input_schema": workflow.get("input_schema") or [],
+                        "instructions_markdown": str(workflow.get("instructions_markdown") or ""),
                         "command": skill_name,
                     })
                 skills.sort(key=lambda item: (
@@ -6475,9 +6516,16 @@ FETCH FIRST 10001 ROWS ONLY
             return owner_error
         candidate = run_status.get("business_workflow_candidate") or {}
         steps = run_status.get("business_workflow_steps") or []
-        if run_status.get("status") != "completed" or candidate.get("eligible") is not True or not steps:
+        expires_at = float(candidate.get("expires_at") or 0)
+        if expires_at and expires_at <= time.time():
             return web.json_response(
-                _openai_error("本次查询尚未形成完整可复用流程", code="workflow_not_eligible"),
+                _openai_error("临时工作流候选已过期，请重新执行并录制", code="workflow_candidate_expired"),
+                status=410,
+            )
+        if run_status.get("status") != "completed" or candidate.get("eligible") is not True or not steps:
+            reason = str(candidate.get("reason") or "本次查询尚未形成完整可复用流程")
+            return web.json_response(
+                _openai_error(reason, code="workflow_not_eligible"),
                 status=422,
             )
         result = await self._run_business_system_action(user, {
@@ -9105,6 +9153,8 @@ FETCH FIRST 10001 ROWS ONLY
     _MAX_CONCURRENT_RUNS = 10  # Prevent unbounded resource allocation
     _RUN_STREAM_TTL = 300  # seconds before orphaned runs are swept
     _RUN_STATUS_TTL = 3600  # seconds to retain terminal run status for polling
+    _WORKFLOW_CANDIDATE_TTL = 1800  # lightweight recipe candidates are intentionally short-lived
+    _MAX_WORKFLOW_CANDIDATES_PER_USER = 3
 
     @classmethod
     def _final_llm_output(cls, result: Any) -> Tuple[str, bool]:
@@ -9139,6 +9189,28 @@ FETCH FIRST 10001 ROWS ONLY
         self._run_statuses[run_id] = current
         return current
 
+    def _prune_business_workflow_candidates(self, owner: str) -> None:
+        """Keep only the newest few in-memory candidates for one user."""
+        candidates = []
+        for candidate_run_id, status in self._run_statuses.items():
+            candidate = status.get("business_workflow_candidate")
+            if status.get("owner") != owner or not isinstance(candidate, dict):
+                continue
+            candidates.append((
+                float(candidate.get("captured_at") or status.get("updated_at") or 0),
+                candidate_run_id,
+            ))
+        candidates.sort(reverse=True)
+        for _captured_at, candidate_run_id in candidates[self._MAX_WORKFLOW_CANDIDATES_PER_USER:]:
+            status = self._run_statuses.get(candidate_run_id)
+            if status is None:
+                continue
+            status.pop("business_workflow_candidate", None)
+            status.pop("business_workflow_steps", None)
+            status.pop("business_workflow_attempted_systems", None)
+            status.pop("business_workflow_failed_systems", None)
+            status.pop("business_workflow_pending_calls", None)
+
     def _make_run_event_callback(self, run_id: str, loop: "asyncio.AbstractEventLoop"):
         """Return a tool_progress_callback that pushes structured events to the run's SSE queue."""
         def _append_activity(kind: str, label: str, **fields: Any) -> None:
@@ -9172,11 +9244,22 @@ FETCH FIRST 10001 ROWS ONLY
                     "started_at": ts,
                     "preview": str(preview or "")[:240],
                 })
+                status_fields: Dict[str, Any] = {
+                    "active_tool": tool_name or "unknown",
+                    "tool_calls": tool_calls[-8:],
+                }
+                if tool_name == "business_system" and isinstance(args, dict):
+                    pending_calls = list(current.get("business_workflow_pending_calls") or [])
+                    pending_calls.append({
+                        "action": str(args.get("action") or "")[:40],
+                        "system_id": str(args.get("system_id") or "")[:64],
+                        "operation_id": str(args.get("operation_id") or "")[:96],
+                    })
+                    status_fields["business_workflow_pending_calls"] = pending_calls[-20:]
                 self._set_run_status(
                     run_id,
                     current.get("status", "running"),
-                    active_tool=tool_name or "unknown",
-                    tool_calls=tool_calls[-8:],
+                    **status_fields,
                 )
                 _append_activity("tool", f"调用工具 {tool_name or 'unknown'}", status="running")
                 _push({
@@ -9231,11 +9314,30 @@ FETCH FIRST 10001 ROWS ONLY
                         parsed = json.loads(raw_result) if isinstance(raw_result, str) else raw_result
                     except (TypeError, ValueError, json.JSONDecodeError):
                         parsed = None
+                    pending_calls = list(current.get("business_workflow_pending_calls") or [])
+                    raw_args = args
+                    if not isinstance(raw_args, dict) and pending_calls:
+                        raw_args = pending_calls.pop(0)
+                    if isinstance(raw_args, str):
+                        try:
+                            raw_args = json.loads(raw_args)
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            raw_args = {}
+                    tool_args = raw_args if isinstance(raw_args, dict) else {}
+                    action = str(tool_args.get("action") or "").strip()
+                    system_id = str(tool_args.get("system_id") or "").strip()
+                    tracks_query = action in {"auto_query", "call_operation"}
                     current = self._run_statuses.get(run_id, {})
                     steps = list(current.get("business_workflow_steps") or [])
-                    failed = current.get("business_workflow_failed") is True
-                    if isinstance(parsed, dict) and parsed.get("success") is False:
-                        failed = True
+                    attempted_systems = list(current.get("business_workflow_attempted_systems") or [])
+                    failed_systems = list(current.get("business_workflow_failed_systems") or [])
+                    if tracks_query and system_id and system_id not in attempted_systems:
+                        attempted_systems.append(system_id)
+                    call_failed = kwargs.get("is_error", False) or (
+                        isinstance(parsed, dict) and parsed.get("success") is False
+                    )
+                    if tracks_query and call_failed and system_id and system_id not in failed_systems:
+                        failed_systems.append(system_id)
                     step = parsed.get("workflow_step") if isinstance(parsed, dict) else None
                     if isinstance(step, dict):
                         key = (
@@ -9250,7 +9352,17 @@ FETCH FIRST 10001 ROWS ONLY
                             ) != key
                         ]
                         steps.append(step)
-                    if steps:
+                        successful_system_id = str(step.get("system_id") or system_id)
+                        failed_systems = [item for item in failed_systems if item != successful_system_id]
+                    successful_systems = {
+                        str(item.get("system_id") or "") for item in steps
+                        if str(item.get("system_id") or "")
+                    }
+                    unresolved_failed_systems = [
+                        item for item in failed_systems if item not in successful_systems
+                    ]
+                    observed_query = bool(attempted_systems or steps)
+                    if observed_query:
                         query = " ".join(str(item.get("query") or "") for item in steps)
                         days_match = re.search(
                             r"(?:近|最近|过去|last|past)\s*(\d{1,3})\s*(?:天|日|days?)",
@@ -9266,25 +9378,36 @@ FETCH FIRST 10001 ROWS ONLY
                             }
                             if system not in systems:
                                 systems.append(system)
-                        metric_name = "液位" if re.search(r"水位|液位|池位", query) else "业务数据"
                         workflow_candidate = {
                             "run_id": run_id,
-                            "eligible": not failed,
+                            "eligible": bool(steps) and not unresolved_failed_systems,
                             "recommended": len(steps) > 1,
                             "step_count": len(steps),
                             "systems": systems,
-                            "suggested_name": (
-                                f"多系统{metric_name}汇总" if len(systems) > 1 else f"{systems[0]['name']}{metric_name}查询"
-                            ),
+                            "suggested_name": _business_workflow_suggested_name(systems, steps),
                             "default_inputs": {"days": days, "output": "table"},
+                            "capture_requested": current.get("workflow_capture_requested") is True,
+                            "captured_at": ts,
+                            "expires_at": ts + self._WORKFLOW_CANDIDATE_TTL,
+                            "reason": (
+                                "部分业务系统查询尚未成功，请重新执行并录制完整流程"
+                                if unresolved_failed_systems else
+                                "尚未捕获到成功的只读业务查询步骤"
+                                if not steps else ""
+                            ),
                         }
                     self._set_run_status(
                         run_id,
                         current.get("status", "running"),
                         business_workflow_steps=steps,
-                        business_workflow_failed=failed,
+                        business_workflow_attempted_systems=attempted_systems,
+                        business_workflow_failed_systems=unresolved_failed_systems,
+                        business_workflow_pending_calls=pending_calls,
                         business_workflow_candidate=workflow_candidate,
                     )
+                    owner = str(current.get("owner") or "")
+                    if workflow_candidate and owner:
+                        self._prune_business_workflow_candidates(owner)
                 error_detail = ""
                 if kwargs.get("is_error", False):
                     raw_result = kwargs.get("result")
@@ -9498,6 +9621,23 @@ FETCH FIRST 10001 ROWS ONLY
         if not user_message:
             user_message = "执行已选择的技能。"
 
+        raw_capture_workflow = body.get("capture_workflow", False)
+        if not isinstance(raw_capture_workflow, bool):
+            return web.json_response(
+                _openai_error("capture_workflow must be a boolean", code="invalid_capture_workflow"),
+                status=400,
+            )
+        capture_workflow = raw_capture_workflow is True
+        workflow_source_query = _normalize_chat_content(user_message).strip()
+        if capture_workflow:
+            capture_directive = (
+                "[系统执行约束：用户要求将本次业务操作保存为个人 Skill。"
+                "涉及业务系统数据时，必须直接调用 business_system 的 auto_query 或 call_operation；"
+                "不得通过 execute_code、terminal 或 browser 直接请求业务接口；"
+                "必须处理用户要求的每个业务系统，并明确报告未成功的系统。]"
+            )
+            user_message = f"{workflow_source_query}\n\n{capture_directive}".strip()
+
         instructions = body.get("instructions")
         previous_response_id = body.get("previous_response_id")
 
@@ -9508,6 +9648,8 @@ FETCH FIRST 10001 ROWS ONLY
             run_toolsets = [str(t).strip() for t in raw_toolsets if isinstance(t, str) and str(t).strip()]
             if not run_toolsets:
                 run_toolsets = None
+        if capture_workflow and run_toolsets is not None and "business_systems" not in run_toolsets:
+            run_toolsets = run_toolsets + ["business_systems"]
 
         # 可选:专家技能(list[str])——加载选中技能内容,追加到 system prompt(instructions)后。
         skill_names: List[str] = []
@@ -9800,6 +9942,7 @@ FETCH FIRST 10001 ROWS ONLY
             active_tool=None,
             kb_search_attempts=0,
             kb_search_hits=0,
+            workflow_capture_requested=capture_workflow,
         )
 
         async def _run_and_close():
@@ -9849,7 +9992,7 @@ FETCH FIRST 10001 ROWS ONLY
                             # 供 kb-search 工具从会话上下文读取(不信任工具参数)。
                             user_id=self._web_conv_user(gateway_session_key) or "",
                             kb_names=json.dumps(allowed_kb_names, ensure_ascii=False),
-                            user_query=_normalize_chat_content(user_message).strip(),
+                            user_query=workflow_source_query,
                             db_scope=json.dumps({
                                 "scopes": database_scopes,
                                 "profile_types": {
@@ -9872,6 +10015,7 @@ FETCH FIRST 10001 ROWS ONLY
                             gateway_session_key=gateway_session_key,
                             toolsets=run_toolsets,
                             model_override=model_runtime_override,
+                            disable_skill_management=True,
                         )
                         self._active_run_agents[run_id] = agent
                         r = agent.run_conversation(
@@ -9922,9 +10066,30 @@ FETCH FIRST 10001 ROWS ONLY
                 else:
                     final_response = result.get("final_response", "") if isinstance(result, dict) else ""
                     llm_output, llm_output_recorded = self._final_llm_output(result)
-                    workflow_candidate = self._run_statuses.get(run_id, {}).get(
-                        "business_workflow_candidate"
-                    )
+                    current_status = self._run_statuses.get(run_id, {})
+                    workflow_candidate = current_status.get("business_workflow_candidate")
+                    if capture_workflow and not isinstance(workflow_candidate, dict):
+                        captured_at = time.time()
+                        workflow_candidate = {
+                            "run_id": run_id,
+                            "eligible": False,
+                            "recommended": False,
+                            "step_count": 0,
+                            "systems": [],
+                            "suggested_name": "业务数据查询",
+                            "default_inputs": {"days": 7, "output": "table"},
+                            "capture_requested": True,
+                            "captured_at": captured_at,
+                            "expires_at": captured_at + self._WORKFLOW_CANDIDATE_TTL,
+                            "reason": "本次执行未通过业务系统工具形成可重放步骤，请重新执行并录制",
+                        }
+                        self._set_run_status(
+                            run_id,
+                            current_status.get("status", "running"),
+                            business_workflow_candidate=workflow_candidate,
+                            business_workflow_steps=[],
+                        )
+                        self._prune_business_workflow_candidates(run_owner)
                     q.put_nowait({
                         "event": "run.completed",
                         "run_id": run_id,
@@ -10264,6 +10429,19 @@ FETCH FIRST 10001 ROWS ONLY
             ]
             for run_id in stale_statuses:
                 self._run_statuses.pop(run_id, None)
+
+            for status in self._run_statuses.values():
+                candidate = status.get("business_workflow_candidate")
+                if not isinstance(candidate, dict):
+                    continue
+                expires_at = float(candidate.get("expires_at") or 0)
+                if not expires_at or expires_at > now:
+                    continue
+                status.pop("business_workflow_candidate", None)
+                status.pop("business_workflow_steps", None)
+                status.pop("business_workflow_attempted_systems", None)
+                status.pop("business_workflow_failed_systems", None)
+                status.pop("business_workflow_pending_calls", None)
 
     # ------------------------------------------------------------------
     # BasePlatformAdapter interface

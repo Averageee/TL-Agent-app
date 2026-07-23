@@ -1,5 +1,32 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-23：个人 Skill 稳定录制与可读说明（✅ 已部署）
+
+- “保存为 Skill”升级为明确 Run 协议：原请求携带 `capture_workflow=true`；事后保存直接使用最近临时候选，缺失或过期时由用户确认后重新执行录制，不再作为普通对话处理。
+- `auto_query` 和 `call_operation` 均生成可重放步骤；探索失败可由同系统后续成功恢复，残缺多系统流程返回明确原因。
+- 临时候选只在内存保留 30 分钟，每用户最多 3 个，不保存参数值、查询结果或接口响应；保存后的 WorkflowRecipe 才进入用户级 `business_workflows.json`。
+- 个人 Skill 同时生成无密 `instructions_markdown`；“我的技能”和顶部已安装中的个人卡片可点击查看说明并填写运行参数，旧 Skill 动态生成兼容说明。
+- 生产 `py_compile` 和后端专项测试 56 项通过；前端唯一一次构建通过（617 模块，资源 `index-DR-w6VDv.js` / `index-DR3lYx8_.css` / `answerChartRuntime-CvBwvmlO.js`）。
+- 前后端源码、测试、运行时插件和前端资源已部署，gateway 本轮只重启一次；nginx 未修改或 reload，未产生非 Git backup。
+
+## 2026-07-22：个人 Skill 生成链路修复（✅ 已部署）
+
+- 修复前台模型把业务查询 SOP 通过 Hermes 原生 `skill_manage` 写入全局 `.hermes/skills` 的错误路径；前台 Run 不再暴露全局 Skill 写工具，生成操作统一落到当前用户 WorkflowRecipe。
+- 工作流候选按系统和指标生成中文概括名；原请求包含“生成 Skill”时，查询完成自动打开保存窗口，保存后刷新并默认展示“我的技能”。
+- 从状态库恢复 u1001 最近一次四水厂查询的 4 个确定性只读步骤，迁移为“四水厂水位汇总”个人 Skill，并移除错误全局副本；最小备份位于 `/usr/local/lib/agent-deploy/backups/business-workflow-skill-routing-20260722-173721`。
+- 前端唯一一次构建通过（617 模块，最终资源 `index-j7ha-Wxo.js` / `index-D66PJPUP.css` / `answerChartRuntime-CvBwvmlO.js`）。
+- 生产 `py_compile` 和专项测试通过（`30 passed`）；受控 SSE 浏览器验收确认原请求包含“生成 Skill”时自动打开保存窗口，预填“四水厂水位汇总”，控制台无错误。
+- 前后端源码、测试和前端资源已部署，gateway 本轮只重启一次；nginx 未修改或 reload。
+
+## 2026-07-22：技能市场与我的技能分区（✅ 已部署）
+
+- 技能页增加“技能市场 / 我的技能”双页签，位置和样式对齐专家页“专家 / 专家团”；切换时复用现有搜索、分类和普通 Skill 卡片。
+- 顶部原“已安装”区保持不变；公共市场过滤当前用户的 `business_workflow`，“我的技能”只展示当前账号由对话总结生成的个人工作流，不再误用已安装集合。
+- 新生成的个人 Skill 自动安装后会同时出现在顶部“已安装”和下方“我的技能”；移除安装状态不删除个人 Skill，后端既有用户归属与运行权限校验不变。
+- 本次语义纠正唯一一次前端构建通过（617 模块，最终资源 `index-BijT1f7i.js` / `index-D66PJPUP.css` / `answerChartRuntime-CvBwvmlO.js`）。
+- 最终构建产物浏览器验收确认顶部已安装区保留、市场与个人 Skill 分离，桌面布局无横向溢出、文字重叠或控制台错误。
+- 前端源码和资源已部署；gateway 未重启，nginx 未修改或 reload，未产生非 Git backup。
+
 ## 2026-07-22：前台结果区内部滚动修复（✅ 已部署）
 
 - 业务系统第一次修复把滚动放到了整个页面；按最终交互要求改为顶部表单、分类和排序固定，仅下方结果区滚动。

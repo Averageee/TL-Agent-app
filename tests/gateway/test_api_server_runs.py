@@ -157,6 +157,45 @@ class TestStartRun:
         assert resp.status == 400
 
     @pytest.mark.asyncio
+    async def test_capture_workflow_requires_boolean(self, adapter):
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                "/v1/runs",
+                json={"input": "query plants", "capture_workflow": "yes"},
+            )
+        assert resp.status == 400
+
+    @pytest.mark.asyncio
+    async def test_capture_workflow_adds_current_turn_constraint(self, adapter):
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent = MagicMock()
+                mock_agent.run_conversation.return_value = {"final_response": "done"}
+                mock_agent.session_prompt_tokens = 0
+                mock_agent.session_completion_tokens = 0
+                mock_agent.session_total_tokens = 0
+                mock_create.return_value = mock_agent
+
+                resp = await cli.post(
+                    "/v1/runs",
+                    json={"input": "查询四个水厂水位", "capture_workflow": True},
+                )
+                data = await resp.json()
+                for _ in range(20):
+                    status = await (await cli.get(f"/v1/runs/{data['run_id']}")).json()
+                    if status["status"] == "completed":
+                        break
+                    await asyncio.sleep(0.05)
+
+        sent = mock_agent.run_conversation.call_args.kwargs["user_message"]
+        assert sent.startswith("查询四个水厂水位")
+        assert "必须直接调用 business_system" in sent
+        assert status["workflow_capture_requested"] is True
+        assert status["business_workflow_candidate"]["eligible"] is False
+
+    @pytest.mark.asyncio
     async def test_start_invalid_history_does_not_allocate_run(self, adapter):
         app = _create_runs_app(adapter)
         async with TestClient(TestServer(app)) as cli:

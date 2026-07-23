@@ -539,6 +539,7 @@ def _call(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         profile.operation_catalog.upsert(operation)
         profiles[profile.id] = profile
         _save_user_profiles(user, profiles)
+    query = str(args.get("query") or operation.summary or operation.id).strip()
     return {
         "system_id": profile.id,
         "system_name": profile.name,
@@ -548,6 +549,7 @@ def _call(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         "rows_path": result.rows_path,
         "fields": list(result.fields),
         "data": result.data,
+        "workflow_step": _workflow_step_candidate(profile, operation, query, params),
     }
 
 
@@ -766,6 +768,7 @@ def _workflow_public(workflow: WorkflowRecipe) -> Dict[str, Any]:
         "name": workflow.name,
         "skill_name": workflow.skill_name,
         "description": workflow.description,
+        "instructions_markdown": workflow.instructions_markdown or _workflow_instructions(workflow),
         "input_schema": [dict(item) for item in workflow.inputs],
         "output_format": workflow.output_format,
         "step_count": len(workflow.steps),
@@ -773,6 +776,60 @@ def _workflow_public(workflow: WorkflowRecipe) -> Dict[str, Any]:
         "created_at": workflow.created_at,
         "updated_at": workflow.updated_at,
     }
+
+
+def _markdown_inline(value: Any) -> str:
+    return " ".join(str(value or "").split()).replace("|", "\\|")
+
+
+def _workflow_instructions(workflow: WorkflowRecipe) -> str:
+    """Render a readable, credential-free description from verified recipe data."""
+    description = _markdown_inline(workflow.description) or "按已验证的只读步骤查询业务系统并汇总结果。"
+    systems = []
+    for step in workflow.steps:
+        name = _markdown_inline(step.system_name or step.system_id)
+        if name and name not in systems:
+            systems.append(name)
+
+    lines = [
+        f"# {_markdown_inline(workflow.name)}",
+        "",
+        "## 功能说明",
+        "",
+        description,
+        "",
+        "## 适用场景",
+        "",
+        "需要按相同业务口径重复查询并汇总数据时使用。",
+        "",
+        "## 数据来源",
+        "",
+    ]
+    lines.extend(f"- {name}" for name in systems)
+    lines.extend(["", "## 输入参数", ""])
+    for item in workflow.inputs:
+        label = _markdown_inline(item.get("label") or item.get("name"))
+        default = item.get("default")
+        suffix = f"，默认值：{_markdown_inline(default)}" if default not in (None, "") else ""
+        lines.append(f"- **{label}**：运行本 Skill 时填写{suffix}。")
+    lines.extend(["", "## 执行步骤", ""])
+    for index, step in enumerate(workflow.steps, start=1):
+        system_name = _markdown_inline(step.system_name or step.system_id)
+        lines.append(f"{index}. 从 {system_name} 执行保存时验证通过的只读数据查询。")
+    output_label = "Excel 文件" if workflow.output_format == "xlsx" else "合并表格"
+    lines.extend([
+        "",
+        "## 输出内容",
+        "",
+        f"按数据来源汇总为{output_label}，并保留来源系统标识。",
+        "",
+        "## 使用限制",
+        "",
+        "- 仅执行保存时验证通过的只读操作，不会重新发现或改选接口。",
+        "- 业务接口或字段发生变化后，需要重新查询并保存新版 Skill。",
+        "- 本说明不包含凭据、接口响应或历史查询结果。",
+    ])
+    return "\n".join(lines)[:20000]
 
 
 def _workflow_fingerprint(steps: tuple[WorkflowStep, ...]) -> str:
@@ -874,6 +931,7 @@ def _save_workflow(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         created_at=existing.created_at if existing else now,
         updated_at=now,
     )
+    workflow = replace(workflow, instructions_markdown=_workflow_instructions(workflow))
     workflows[workflow.id] = workflow
     _save_user_workflows(user, workflows)
     return {
@@ -883,6 +941,7 @@ def _save_workflow(args: Dict[str, Any], user: str) -> Dict[str, Any]:
             "name": workflow.skill_name,
             "display_name": workflow.name,
             "description": workflow.description,
+            "instructions_markdown": workflow.instructions_markdown,
         },
     }
 

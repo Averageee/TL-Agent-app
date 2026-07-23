@@ -159,6 +159,7 @@ def test_models_round_trip_without_secret_fields():
     recipe = plugin.WorkflowRecipe(
         id="cross-system-summary",
         name="Cross-system summary",
+        instructions_markdown="# Cross-system summary\n\nReadable instructions.",
         steps=(
             plugin.WorkflowStep(
                 system_id="system-a",
@@ -189,6 +190,7 @@ def test_models_round_trip_without_secret_fields():
     )
 
     assert "password" not in serialized
+    assert restored.workflow_recipes[0].instructions_markdown.startswith("# Cross-system summary")
     assert "access_token" not in serialized
     assert restored.connector_type == "rest_json"
     assert restored.operation_catalog.get("listRecords").path == "/records"
@@ -480,6 +482,9 @@ def test_heterogeneous_system_discovery_query_and_excel(tmp_path, monkeypatch):
         assert result_a["data"] == [{
             "plant": "plant-a", "date": "2026-07-17", "waterLevel": 2.7, "token": "***"
         }]
+        assert result_a["workflow_step"]["system_id"] == "plant-a"
+        assert result_a["workflow_step"]["operation_id"] == "getPlantLevels"
+        assert result_a["workflow_step"]["parameter_bindings"]["date"] == "{{date_start}}"
         assert result_b["data"] == [{"site": "plant-b", "value": 3.2}]
         assert result_c["data"] == [{"asset": "compressor-a", "utilization": 82.4}]
 
@@ -595,6 +600,10 @@ def test_user_workflow_saves_cross_system_steps_and_replays_with_inputs(tmp_path
         )
         assert saved["success"] is True
         assert saved["workflow"]["step_count"] == 2
+        assert saved["workflow"]["instructions_markdown"].startswith("# Two Plant Levels")
+        assert "A Water Plant" in saved["workflow"]["instructions_markdown"]
+        assert "basic-pass" not in saved["workflow"]["instructions_markdown"]
+        assert "bearer-secret" not in saved["workflow"]["instructions_markdown"]
         assert saved["skill"]["name"].startswith("business-workflow-")
 
         replayed = _call(
