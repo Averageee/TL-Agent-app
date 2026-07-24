@@ -96,6 +96,18 @@ def _make_app(adapter: APIServerAdapter) -> web.Application:
         "/api/business-systems/{system_id}/test",
         adapter._handle_test_business_system,
     )
+    app.router.add_get(
+        "/api/business-discovery-jobs",
+        adapter._handle_list_business_discovery_jobs,
+    )
+    app.router.add_get(
+        "/api/business-discovery-jobs/{job_id}",
+        adapter._handle_get_business_discovery_job,
+    )
+    app.router.add_post(
+        "/api/business-discovery-jobs/{job_id}/cancel",
+        adapter._handle_cancel_business_discovery_job,
+    )
     app.router.add_delete(
         "/api/business-systems/{system_id}",
         adapter._handle_delete_business_system,
@@ -215,26 +227,47 @@ async def test_session_key_header_does_not_authenticate(adapter):
 async def test_business_system_connection_endpoints_use_authenticated_plugin_dispatch(adapter):
     calls = []
 
-    async def dispatch(user, args):
-        calls.append((user, args))
+    async def dispatch(user, args, **kwargs):
+        calls.append((user, args, kwargs))
         if args["action"] == "list_systems":
             return {"success": True, "systems": []}
-        if args["action"] == "register_and_discover":
-            return {"success": True, "system": {"id": args["system_id"]}, "count": 1}
-        if args["action"] == "discover_openapi":
-            return {"success": True, "count": 1, "operations": [{"id": "levels"}]}
+        if args["action"] == "register_and_start_discovery":
+            return {"success": True, "system": {"id": args["system_id"]}, "job": {"id": "job-1"}}
+        if args["action"] == "start_discovery":
+            return {"success": True, "job": {"id": "job-2"}}
+        if args["action"] == "list_discovery_jobs":
+            return {"success": True, "jobs": [{"id": "job-2", "system_id": "plant-a"}]}
+        if args["action"] == "get_discovery_job":
+            return {"success": True, "job": {"id": args["job_id"], "status": "running"}}
+        if args["action"] == "cancel_discovery_job":
+            return {"success": True, "job": {"id": args["job_id"], "status": "cancelling"}}
         if args["action"] == "test_connection":
             return {"success": True, "reachable": True, "operation_id": "levels"}
         return {"success": True, "deleted": args["system_id"]}
 
     app = _make_app(adapter)
-    with patch.object(adapter, "_run_business_system_action", new=AsyncMock(side_effect=dispatch)):
+    with (
+        patch.object(adapter, "_web_admins", return_value={"admin"}),
+        patch.object(adapter, "_run_business_system_action", new=AsyncMock(side_effect=dispatch)),
+    ):
         async with TestClient(TestServer(app)) as client:
-            headers = _headers(adapter, "u1001")
-            listed = await client.get("/api/business-systems", headers=headers)
+            user_headers = _headers(adapter, "u1001")
+            admin_headers = _headers(adapter, "admin")
+            listed = await client.get("/api/business-systems", headers=user_headers)
+            forbidden = await client.post(
+                "/api/business-systems",
+                headers=user_headers,
+                json={
+                    "system_id": "forbidden-system",
+                    "name": "Forbidden System",
+                    "base_url": "https://plant.example.com",
+                    "auth_type": "none",
+                },
+            )
+            forbidden_body = await forbidden.json()
             created = await client.post(
                 "/api/business-systems",
-                headers=headers,
+                headers=admin_headers,
                 json={
                     "system_id": "plant-a",
                     "name": "Plant A",
@@ -247,24 +280,39 @@ async def test_business_system_connection_endpoints_use_authenticated_plugin_dis
             )
             discovered = await client.post(
                 "/api/business-systems/plant-a/discover",
-                headers=headers,
+                headers=admin_headers,
                 json={},
+            )
+            jobs = await client.get("/api/business-discovery-jobs", headers=admin_headers)
+            job = await client.get("/api/business-discovery-jobs/job-2", headers=admin_headers)
+            cancelled = await client.post(
+                "/api/business-discovery-jobs/job-2/cancel",
+                headers=admin_headers,
             )
             tested = await client.post(
                 "/api/business-systems/plant-a/test",
-                headers=headers,
+                headers=admin_headers,
             )
-            deleted = await client.delete("/api/business-systems/plant-a", headers=headers)
+            deleted = await client.delete("/api/business-systems/plant-a", headers=admin_headers)
 
     assert listed.status == 200
-    assert created.status == 201
-    assert discovered.status == 200
+    assert forbidden.status == 403
+    assert forbidden_body["error"]["code"] == "not_admin"
+    assert created.status == 202
+    assert discovered.status == 202
+    assert jobs.status == 200
+    assert job.status == 200
+    assert cancelled.status == 200
     assert tested.status == 200
     assert deleted.status == 200
     assert [item[1]["action"] for item in calls] == [
-        "list_systems", "register_and_discover", "discover_openapi", "test_connection", "delete_system",
+        "list_systems", "register_and_start_discovery", "start_discovery",
+        "list_discovery_jobs", "get_discovery_job", "cancel_discovery_job",
+        "test_connection", "delete_system",
     ]
-    assert calls[1][0] == "u1001"
+    assert calls[0][0] == "u1001"
+    assert all(item[0] == "admin" for item in calls[1:])
+    assert all(item[2].get("admin_authorized") is True for item in calls[1:])
     assert "ignored" not in calls[1][1]
 
 

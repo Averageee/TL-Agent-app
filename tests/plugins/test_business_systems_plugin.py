@@ -129,6 +129,13 @@ class _BusinessHandler(BaseHTTPRequestHandler):
 
 
 def _call(plugin, **args):
+    return json.loads(plugin._handle(
+        args,
+        admin_authorized=str(args.get("action") or "") in plugin._MANAGEMENT_ACTIONS,
+    ))
+
+
+def _model_call(plugin, **args):
     return json.loads(plugin._handle(args))
 
 
@@ -151,7 +158,29 @@ def test_tool_schema_exposes_safe_high_level_actions_only():
     assert "run_workflow" in schema["parameters"]["properties"]["action"]["enum"]
     assert "save_workflow" not in schema["parameters"]["properties"]["action"]["enum"]
     assert "password" not in schema["parameters"]["properties"]
+    assert "refresh_discovery" not in schema["parameters"]["properties"]
     assert "function" not in schema
+
+
+def test_management_actions_require_server_side_admin_authorization(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    plugin = _load_plugin()
+    tokens = set_session_vars(user_id="u1001")
+    try:
+        result = _model_call(
+            plugin,
+            action="register_system",
+            system_id="forbidden-system",
+            name="Forbidden System",
+            base_url="https://system.internal",
+            auth_type="none",
+        )
+    finally:
+        clear_session_vars(tokens)
+
+    assert result["success"] is False
+    assert "administrator permission" in result["error"]
+    assert not (tmp_path / "business_systems.json").exists()
 
 
 def test_models_round_trip_without_secret_fields():
@@ -274,10 +303,10 @@ def test_workflow_categories_are_user_scoped_and_protect_non_empty_categories(tm
         clear_session_vars(tokens)
 
 
-def test_legacy_profile_migrates_when_saved(tmp_path, monkeypatch):
+def test_legacy_shared_profile_migrates_when_saved(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "business_systems.json").write_text(json.dumps({
-        "u1001": {
+        "$shared": {
             "legacy-system": {
                 "id": "legacy-system",
                 "name": "Legacy System",
@@ -320,7 +349,7 @@ def test_legacy_profile_migrates_when_saved(tmp_path, monkeypatch):
         clear_session_vars(tokens)
 
     migrated = json.loads((tmp_path / "business_systems.json").read_text(encoding="utf-8"))
-    stored = migrated["u1001"]["legacy-system"]
+    stored = migrated["$shared"]["legacy-system"]
     assert stored["schema_version"] == 2
     assert stored["connector_type"] == "rest_json"
     assert stored["credential"]["provider"] != "custom:web-business-other-user"
@@ -591,7 +620,7 @@ def test_heterogeneous_system_discovery_query_and_excel(tmp_path, monkeypatch):
         server.server_close()
 
 
-def test_systems_are_isolated_by_web_user(tmp_path, monkeypatch):
+def test_shared_systems_are_visible_to_all_web_users(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     plugin = _load_plugin()
     first_tokens = set_session_vars(user_id="u1001")
@@ -599,8 +628,8 @@ def test_systems_are_isolated_by_web_user(tmp_path, monkeypatch):
         created = _call(
             plugin,
             action="register_system",
-            system_id="private-system",
-            name="Private System",
+            system_id="shared-system",
+            name="Shared System",
             base_url="https://system.internal",
             auth_type="none",
         )
@@ -611,11 +640,58 @@ def test_systems_are_isolated_by_web_user(tmp_path, monkeypatch):
     second_tokens = set_session_vars(user_id="u1002")
     try:
         listed = _call(plugin, action="list_systems")
-        assert listed == {"success": True, "systems": []}
-        missing = _call(plugin, action="list_operations", system_id="private-system")
-        assert missing["success"] is False
+        assert [item["id"] for item in listed["systems"]] == ["shared-system"]
+        operations = _call(plugin, action="list_operations", system_id="shared-system")
+        assert operations == {"success": True, "system_id": "shared-system", "operations": []}
     finally:
         clear_session_vars(second_tokens)
+
+    stored = json.loads((tmp_path / "business_systems.json").read_text(encoding="utf-8"))
+    assert set(stored) == {"$shared"}
+
+
+def test_auto_query_never_rediscovers_shared_systems(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    plugin = _load_plugin()
+    tokens = set_session_vars(user_id="u1001")
+    try:
+        created = _call(
+            plugin,
+            action="register_system",
+            system_id="empty-shared-system",
+            name="Empty Shared System",
+            base_url="https://system.internal",
+            auth_type="none",
+        )
+        assert created["success"] is True
+        discovery_calls = []
+        monkeypatch.setattr(
+            plugin.get_connector("rest_json"),
+            "discover",
+            lambda *_args, **_kwargs: discovery_calls.append(True),
+        )
+
+        empty = _call(
+            plugin,
+            action="auto_query",
+            system_id="empty-shared-system",
+            query="查询数据",
+        )
+        refresh = _call(
+            plugin,
+            action="auto_query",
+            system_id="empty-shared-system",
+            query="查询数据",
+            refresh_discovery=True,
+        )
+    finally:
+        clear_session_vars(tokens)
+
+    assert empty["success"] is False
+    assert "contact an administrator" in empty["error"]
+    assert refresh["success"] is False
+    assert "only administrators" in refresh["error"]
+    assert discovery_calls == []
 
 
 def test_user_workflow_saves_cross_system_steps_and_replays_with_inputs(tmp_path, monkeypatch):
@@ -697,7 +773,7 @@ def test_user_workflow_saves_cross_system_steps_and_replays_with_inputs(tmp_path
 
         blocked_delete = _call(plugin, action="delete_system", system_id="plant-a")
         assert blocked_delete["success"] is False
-        assert "referenced by workflows" in blocked_delete["error"]
+        assert "referenced by 1 personal workflow" in blocked_delete["error"]
         stored = (tmp_path / "business_workflows.json").read_text(encoding="utf-8")
         assert "basic-pass" not in stored
         assert "bearer-secret" not in stored
@@ -716,6 +792,9 @@ def test_user_workflow_saves_cross_system_steps_and_replays_with_inputs(tmp_path
             workflow_inputs={"days": 7, "output": "table"},
         )
         assert forbidden["success"] is False
+        cross_user_delete = _call(plugin, action="delete_system", system_id="plant-a")
+        assert cross_user_delete["success"] is False
+        assert "1 personal workflow" in cross_user_delete["error"]
     finally:
         clear_session_vars(other_tokens)
 
@@ -882,6 +961,12 @@ def test_controlled_browser_discovery_form_login_and_auto_query(tmp_path, monkey
                 "passwordField": "password",
                 "url": f"{origin}/app",
             }
+        elif "loginCaptured:" in str(expression):
+            result = {
+                "url": f"{origin}/app",
+                "ready": "complete",
+                "loginCaptured": True,
+            }
         elif "querySelectorAll('a,button')" in str(expression):
             result = ["查询水位"]
         elif "requests.slice" in str(expression):
@@ -895,6 +980,35 @@ def test_controlled_browser_discovery_form_login_and_auto_query(tmp_path, monkey
     monkeypatch.setattr(browser_tool, "browser_navigate", browser_navigate)
     monkeypatch.setattr(browser_tool, "browser_console", browser_console)
     monkeypatch.setattr(browser_tool, "cleanup_browser", lambda _task_id: None)
+    discovery = sys.modules[f"{plugin.__name__}.discovery"]
+    connectors = sys.modules[f"{plugin.__name__}.connectors"]
+    models = sys.modules[f"{plugin.__name__}.models"]
+
+    def playwright_discovery(profile, _credentials, **_kwargs):
+        normalized = [{
+            **capture,
+            "body": {},
+            "request_encoding": capture.get("requestEncoding") or "",
+            "response_body": capture.get("responseBody"),
+            "page_title": "A Water Plant",
+        } for capture in captures]
+        operations = discovery._build_operations(profile, normalized)
+        return models.DiscoveryResult(
+            source="playwright-network",
+            catalog=models.OperationCatalog(operations=operations, source="playwright-network"),
+            connector_config={
+                "login_path": f"{origin}/api/login",
+                "login_encoding": "json",
+                "username_field": "username",
+                "password_field": "password",
+                "token_path": "access_token",
+                "token_header": "Authorization",
+                "token_prefix": "Bearer",
+            },
+            report={"visited_pages": 1, "captured_requests": 2},
+        )
+
+    monkeypatch.setattr(connectors, "discover_with_browser", playwright_discovery)
 
     tokens = set_session_vars(user_id="u1001", session_id="session-water")
     try:
@@ -912,7 +1026,7 @@ def test_controlled_browser_discovery_form_login_and_auto_query(tmp_path, monkey
 
         discovered = _call(plugin, action="discover_openapi", system_id="plant-water")
         assert discovered["success"] is True
-        assert discovered["source"] == "browser-network"
+        assert discovered["source"] == "playwright-network"
         assert discovered["operations"][0]["rows_path"] == "data.series"
         assert "water_level" in discovered["operations"][0]["tags"]
 
@@ -934,3 +1048,77 @@ def test_controlled_browser_discovery_form_login_and_auto_query(tmp_path, monkey
         clear_session_vars(tokens)
         server.shutdown()
         server.server_close()
+
+
+def test_playwright_capture_accepts_read_only_post_without_retaining_values(monkeypatch):
+    plugin = _load_plugin()
+    discovery = sys.modules[f"{plugin.__name__}.discovery"]
+    origin = "https://diagnostic.example"
+
+    def browser_navigate(_url, task_id=None):
+        return json.dumps({"success": True, "task_id": task_id})
+
+    captures = [{
+        "method": "POST",
+        "url": f"{origin}/api/search",
+        "requestBodyKeys": ["query"],
+        "requestEncoding": "json",
+        "requestHeaderNames": ["content-type"],
+        "status": 200,
+        "responseType": "application/json",
+        "responseBody": {"items": [{"name": "hidden-value"}]},
+        "label": "查询数据",
+    }]
+
+    def browser_console(*, expression=None, task_id=None, clear=False):
+        del task_id, clear
+        expression = str(expression)
+        if expression == "location.href":
+            result = f"{origin}/login"
+        elif "loginForm:false" in expression:
+            result = {
+                "loginForm": True,
+                "usernameField": "username",
+                "passwordField": "password",
+                "formAction": f"{origin}/session",
+                "formMethod": "POST",
+            }
+        elif "loginCaptured:" in expression:
+            result = {
+                "url": f"{origin}/dashboard",
+                "ready": "complete",
+                "loginCaptured": False,
+            }
+        elif "querySelectorAll('a,button')" in expression:
+            result = ["查询数据"]
+        elif "requests.slice" in expression:
+            result = captures
+        else:
+            result = True
+        return json.dumps({"success": True, "result": result})
+
+    import tools.browser_tool as browser_tool
+
+    monkeypatch.setattr(browser_tool, "browser_navigate", browser_navigate)
+    monkeypatch.setattr(browser_tool, "browser_console", browser_console)
+    monkeypatch.setattr(browser_tool, "cleanup_browser", lambda _task_id: None)
+    profile = plugin.SystemProfile(
+        id="diagnostic-system",
+        name="Diagnostic System",
+        connector_type="rest_json",
+        base_url=f"{origin}/login",
+        credential=plugin.CredentialRef(provider="custom:diagnostic", auth_type="form"),
+    )
+
+    captures[0]["body"] = {"query": ""}
+    captures[0]["request_encoding"] = "json"
+    captures[0]["response_body"] = captures[0].pop("responseBody")
+    captures[0]["page_title"] = "数据查询"
+    operations = discovery._build_operations(profile, captures)
+
+    assert len(operations) == 1
+    assert operations[0].method == "POST"
+    assert operations[0].request_encoding == "json"
+    serialized = json.dumps(operations[0].to_dict(), ensure_ascii=False)
+    assert "hidden-value" not in serialized
+    assert "secret" not in serialized

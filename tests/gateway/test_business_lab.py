@@ -185,6 +185,47 @@ def test_lab_water_plants_each_expose_three_read_only_operations():
     ))), "data.series")[0]["waterLevel"] == 2.31
 
 
+def test_lab_complex_system_exposes_dictionary_post_query_and_detail():
+    lab = BusinessLab()
+    login = asyncio.run(lab.handle(
+        _Request(
+            "complex/login",
+            method="POST",
+            body={"username": "complex_reader", "password": "LabComplex-2026!"},
+        ),
+        _allow_admin,
+    ))
+    token = _json(login)["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    departments = asyncio.run(lab.handle(
+        _Request("complex/departments", headers=headers),
+        _allow_admin,
+    ))
+    equipment = asyncio.run(lab.handle(
+        _Request(
+            "complex/equipment-search",
+            method="POST",
+            headers=headers,
+            body={"departmentId": "D-OPS", "keyword": "", "pageNo": 1, "pageSize": 1},
+        ),
+        _allow_admin,
+    ))
+    equipment_id = _json(equipment)["payload"]["records"][0]["equipmentId"]
+    detail = asyncio.run(lab.handle(
+        _Request(
+            "complex/equipment-detail",
+            headers=headers,
+            query={"equipmentId": equipment_id},
+        ),
+        _allow_admin,
+    ))
+
+    assert login.status == 200
+    assert len(_json(departments)["data"]["departments"]) == 2
+    assert _json(equipment)["pagination"] == {"pageNo": 1, "pageSize": 1, "total": 2}
+    assert _json(detail)["data"]["records"][0]["equipmentId"] == equipment_id
+
+
 def test_lab_water_plants_expose_thirty_days_of_comparable_level_data():
     lab = BusinessLab()
     plants = {

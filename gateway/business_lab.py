@@ -19,6 +19,9 @@ _INVENTORY_USER = "inventory_reader"
 _INVENTORY_PASSWORD = "LabInventory-2026!"
 _INVENTORY_TOKEN = "lab-inventory-token-2026"
 _ASSETS_API_KEY = "lab-assets-key-2026"
+_COMPLEX_USER = "complex_reader"
+_COMPLEX_PASSWORD = "LabComplex-2026!"
+_COMPLEX_TOKEN = "lab-complex-token-2026"
 _FAULT_MODES = {"healthy", "slow", "unauthorized", "server_error"}
 _WATER_DATES = [f"2026-07-{day:02d} 08:00:00" for day in range(15, 22)]
 _WATER_MONTH_DATES = [
@@ -155,6 +158,17 @@ _WATER_D_ALARMS = [
     {"alarmId": "D-AL-104", "alarmTime": "2026-07-21 06:48:00", "alarmType": "reservoir_level_high", "severity": "info", "status": "open"},
 ]
 
+_COMPLEX_DEPARTMENTS = [
+    {"departmentId": "D-OPS", "departmentName": "运行管理部"},
+    {"departmentId": "D-MNT", "departmentName": "设备维修部"},
+]
+_COMPLEX_EQUIPMENT = [
+    {"equipmentId": "EQ-1001", "equipmentName": "一号提升泵", "departmentId": "D-OPS", "status": "running", "lastInspectionDate": "2026-07-21"},
+    {"equipmentId": "EQ-1002", "equipmentName": "二号提升泵", "departmentId": "D-OPS", "status": "maintenance", "lastInspectionDate": "2026-07-20"},
+    {"equipmentId": "EQ-2001", "equipmentName": "高压配电柜", "departmentId": "D-MNT", "status": "running", "lastInspectionDate": "2026-07-19"},
+    {"equipmentId": "EQ-2002", "equipmentName": "备用发电机", "departmentId": "D-MNT", "status": "standby", "lastInspectionDate": "2026-07-18"},
+]
+
 _WATER_PLANTS = {
     "water": {
         "id": "lab-water",
@@ -225,7 +239,7 @@ class BusinessLab:
         self._lock = threading.Lock()
         self._logs: deque[Dict[str, Any]] = deque(maxlen=200)
         self._faults = {
-            **{system: "healthy" for system in ("crm", "inventory", "assets")},
+            **{system: "healthy" for system in ("crm", "inventory", "assets", "complex")},
             **{system: "healthy" for system in _WATER_PLANTS},
         }
 
@@ -411,6 +425,59 @@ class BusinessLab:
             return web.json_response(payload)
         return web.json_response({"error": "not found"}, status=404)
 
+    async def _complex(self, request: web.Request, operation: str) -> web.Response:
+        if operation == "login" and request.method == "POST":
+            try:
+                body = await request.json()
+            except (ValueError, TypeError):
+                body = {}
+            valid = hmac.compare_digest(str(body.get("username") or ""), _COMPLEX_USER)
+            valid = valid and hmac.compare_digest(str(body.get("password") or ""), _COMPLEX_PASSWORD)
+            status = 200 if valid else 401
+            self._record("complex", operation, status, "form-to-bearer")
+            if not valid:
+                return web.json_response({"error": "invalid complex-system login"}, status=401)
+            return web.json_response({"access_token": _COMPLEX_TOKEN, "token_type": "bearer"})
+        fault = await self._fault_response("complex", operation, "bearer")
+        if fault is not None:
+            return fault
+        raw_authorization = str(request.headers.get("Authorization") or "")
+        if not hmac.compare_digest(raw_authorization, f"Bearer {_COMPLEX_TOKEN}"):
+            self._record("complex", operation, 401, "bearer")
+            return web.json_response({"error": "invalid complex-system token"}, status=401)
+        if operation == "departments" and request.method == "GET":
+            self._record("complex", operation, 200, "bearer")
+            return web.json_response({"data": {"departments": list(_COMPLEX_DEPARTMENTS)}})
+        if operation == "equipment-search" and request.method == "POST":
+            try:
+                body = await request.json()
+            except (ValueError, TypeError):
+                body = {}
+            department_id = str(body.get("departmentId") or "").strip()
+            keyword = str(body.get("keyword") or "").strip().lower()
+            page = int(body.get("pageNo") or 1)
+            page_size = int(body.get("pageSize") or 2)
+            items = [
+                item for item in _COMPLEX_EQUIPMENT
+                if (not department_id or item["departmentId"] == department_id)
+                and (not keyword or keyword in item["equipmentName"].lower())
+            ]
+            selected, total = _page(items, page, page_size)
+            self._record("complex", operation, 200, "bearer")
+            return web.json_response({
+                "payload": {"records": selected},
+                "pagination": {"pageNo": page, "pageSize": page_size, "total": total},
+            })
+        if operation == "equipment-detail" and request.method == "GET":
+            equipment_id = str(request.query.get("equipmentId") or "").strip()
+            rows = [item for item in _COMPLEX_EQUIPMENT if item["equipmentId"] == equipment_id]
+            self._record("complex", operation, 200, "bearer")
+            return web.json_response({"data": {"records": rows}})
+        if operation == "equipment-delete" and request.method == "DELETE":
+            self._record("complex", operation, 409, "bearer")
+            return web.json_response({"error": "write operation blocked in lab"}, status=409)
+        return web.json_response({"error": "not found"}, status=404)
+
     def _control_summary(self) -> Dict[str, Any]:
         with self._lock:
             faults = dict(self._faults)
@@ -456,6 +523,21 @@ class BusinessLab:
                     "rowsPath": "result.devices",
                     "faultMode": faults["assets"],
                 },
+                {
+                    "id": "lab-complex",
+                    "name": "复杂设备管理系统",
+                    "page": "/lab/complex",
+                    "agentBaseUrl": "http://127.0.0.1/lab/complex",
+                    "authType": "form",
+                    "username": _COMPLEX_USER,
+                    "password": _COMPLEX_PASSWORD,
+                    "operations": [
+                        {"label": "查询部门", "path": "/lab-api/complex/departments", "rowsPath": "data.departments"},
+                        {"label": "查询设备", "path": "/lab-api/complex/equipment-search", "rowsPath": "payload.records"},
+                        {"label": "设备详情", "path": "/lab-api/complex/equipment-detail", "rowsPath": "data.records"},
+                    ],
+                    "faultMode": faults["complex"],
+                },
             ]
         systems.extend({
             "id": plant["id"],
@@ -500,7 +582,7 @@ class BusinessLab:
             with self._lock:
                 self._logs.clear()
                 self._faults = {
-                    **{system: "healthy" for system in ("crm", "inventory", "assets")},
+                    **{system: "healthy" for system in ("crm", "inventory", "assets", "complex")},
                     **{system: "healthy" for system in _WATER_PLANTS},
                 }
             return web.json_response({"reset": True})
@@ -537,6 +619,8 @@ class BusinessLab:
                 return await self._assets(request, operation)
             if system in _WATER_PLANTS and request.method in {"GET", "POST"}:
                 return await self._water(request, system, operation)
+            if system == "complex" and request.method in {"GET", "POST", "DELETE"}:
+                return await self._complex(request, operation)
             if system == "control":
                 return await self._control(request, operation, require_admin)
         except (TypeError, ValueError):

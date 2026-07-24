@@ -38,29 +38,39 @@ class OperationParameter:
     required: bool = False
     description: str = ""
     value_format: str = ""
+    example: Any = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        result = {
             "name": self.name,
             "in": self.location,
             "required": self.required,
             "description": self.description,
             "format": self.value_format,
         }
+        if self.example is not None:
+            result["example"] = self.example
+        return result
 
     @classmethod
     def from_dict(cls, raw: Any) -> "OperationParameter":
         value = raw if isinstance(raw, dict) else {}
         name = str(value.get("name") or "").strip()
         location = str(value.get("in") or value.get("location") or "query").strip()
-        if not name or location not in {"path", "query"}:
+        if not name or location not in {"path", "query", "body"}:
             raise ValueError("invalid operation parameter")
+        example = value.get("example")
+        if not isinstance(example, (str, int, float, bool, type(None))):
+            example = None
+        if isinstance(example, str):
+            example = example[:200]
         return cls(
             name=name[:80],
             location=location,
             required=bool(value.get("required")),
             description=str(value.get("description") or "")[:240],
             value_format=str(value.get("format") or "")[:64],
+            example=example,
         )
 
 
@@ -76,6 +86,9 @@ class OperationDefinition:
     response_fields: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     confidence: float = 1.0
+    request_encoding: str = ""
+    dependencies: tuple[str, ...] = ()
+    evidence: tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -89,6 +102,9 @@ class OperationDefinition:
             "response_fields": list(self.response_fields),
             "tags": list(self.tags),
             "confidence": round(float(self.confidence), 3),
+            "request_encoding": self.request_encoding,
+            "dependencies": list(self.dependencies),
+            "evidence": list(self.evidence),
         }
 
     @classmethod
@@ -97,7 +113,7 @@ class OperationDefinition:
         operation_id = str(value.get("id") or "").strip()
         method = str(value.get("method") or "GET").strip().upper()
         path = str(value.get("path") or "").strip()
-        if not operation_id or method != "GET" or not path:
+        if not operation_id or method not in {"GET", "POST"} or not path:
             raise ValueError("invalid read-only operation")
         parameters = []
         for item in value.get("parameters") or []:
@@ -111,7 +127,7 @@ class OperationDefinition:
             confidence = 1.0
         return cls(
             id=operation_id[:96],
-            method="GET",
+            method=method,
             path=path[:500],
             summary=str(value.get("summary") or operation_id)[:240],
             parameters=tuple(parameters[:40]),
@@ -126,6 +142,19 @@ class OperationDefinition:
                 if str(item).strip()
             ),
             confidence=confidence,
+            request_encoding=(
+                str(value.get("request_encoding") or "")
+                if str(value.get("request_encoding") or "") in {"", "json", "form"}
+                else ""
+            ),
+            dependencies=tuple(
+                str(item)[:96] for item in (value.get("dependencies") or [])[:20]
+                if str(item).strip()
+            ),
+            evidence=tuple(
+                str(item)[:240] for item in (value.get("evidence") or [])[:20]
+                if str(item).strip()
+            ),
         )
 
 
@@ -379,6 +408,7 @@ class DiscoveryResult:
     source: str
     catalog: OperationCatalog
     connector_config: Dict[str, Any] = field(default_factory=dict)
+    report: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

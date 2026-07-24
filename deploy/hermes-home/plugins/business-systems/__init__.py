@@ -1,4 +1,4 @@
-"""Generic, user-scoped business REST system integration for TL-Agent."""
+"""Shared business REST system integration for TL-Agent."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from .connectors import (
     normalize_http_base_url,
 )
 from .discovery import semantic_tags
+from .jobs import cancel_job, get_job, latest_job, list_jobs, start_job
 from .models import (
     CredentialRef,
     OperationCatalog,
@@ -43,6 +44,20 @@ _HEADER_RE = re.compile(r"^[A-Za-z0-9-]{1,80}$")
 _WORKFLOW_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
 _WORKFLOW_CATEGORY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _DEFAULT_WORKFLOW_CATEGORY_ID = "business-workflow"
+_SHARED_PROFILE_KEY = "$shared"
+_MANAGEMENT_ACTIONS = {
+    "register_system",
+    "register_and_discover",
+    "register_and_start_discovery",
+    "delete_system",
+    "discover_openapi",
+    "start_discovery",
+    "list_discovery_jobs",
+    "get_discovery_job",
+    "cancel_discovery_job",
+    "save_operation",
+    "test_connection",
+}
 
 
 def _current_user() -> str:
@@ -90,9 +105,9 @@ def _write_store(store: Dict[str, Any]) -> None:
         pass
 
 
-def _user_profiles(user: str) -> Dict[str, SystemProfile]:
+def _shared_profiles() -> Dict[str, SystemProfile]:
     store = _read_store()
-    raw_profiles = store.get(user)
+    raw_profiles = store.get(_SHARED_PROFILE_KEY)
     if not isinstance(raw_profiles, dict):
         return {}
     profiles: Dict[str, SystemProfile] = {}
@@ -101,16 +116,16 @@ def _user_profiles(user: str) -> Dict[str, SystemProfile]:
             continue
         raw = {**raw, "id": str(raw.get("id") or system_id)}
         if not _ID_RE.fullmatch(str(raw["id"])):
-            logger.warning("Ignoring invalid business system id user=%s system=%s", user, system_id)
+            logger.warning("Ignoring invalid shared business system id system=%s", system_id)
             continue
-        expected_provider = _credential_ref(user, str(raw["id"]))
+        expected_provider = _credential_ref(str(raw["id"]))
         try:
             profile = SystemProfile.from_storage_dict(
                 raw,
                 default_credential_provider=expected_provider,
             )
         except (TypeError, ValueError):
-            logger.warning("Ignoring invalid business system profile user=%s system=%s", user, system_id)
+            logger.warning("Ignoring invalid shared business system profile system=%s", system_id)
             continue
         if profile.credential.provider != expected_provider:
             profile.credential = CredentialRef(expected_provider, profile.credential.auth_type)
@@ -118,10 +133,13 @@ def _user_profiles(user: str) -> Dict[str, SystemProfile]:
     return profiles
 
 
-def _save_user_profiles(user: str, profiles: Dict[str, SystemProfile]) -> None:
+def _save_shared_profiles(profiles: Dict[str, SystemProfile]) -> None:
     with _STORE_LOCK:
         store = _read_store()
-        store[user] = {system_id: profile.to_storage_dict() for system_id, profile in profiles.items()}
+        store[_SHARED_PROFILE_KEY] = {
+            system_id: profile.to_storage_dict()
+            for system_id, profile in profiles.items()
+        }
         _write_store(store)
 
 
@@ -180,6 +198,27 @@ def _save_user_workflows(user: str, workflows: Dict[str, WorkflowRecipe]) -> Non
             for workflow_id, workflow in workflows.items()
         }
         _write_workflow_store(store)
+
+
+def _workflow_reference_count(system_id: str) -> int:
+    count = 0
+    for raw_user, raw_workflows in _read_workflow_store().items():
+        user = str(raw_user)
+        if not _ID_RE.fullmatch(user) or not isinstance(raw_workflows, dict):
+            continue
+        for workflow_id, raw in raw_workflows.items():
+            if not isinstance(raw, dict):
+                continue
+            try:
+                workflow = WorkflowRecipe.from_dict({
+                    **raw,
+                    "id": str(raw.get("id") or workflow_id),
+                })
+            except (TypeError, ValueError):
+                continue
+            if any(step.system_id == system_id for step in workflow.steps):
+                count += 1
+    return count
 
 
 def _workflow_category_store_path() -> Path:
@@ -328,9 +367,9 @@ def _delete_workflow_category(args: Dict[str, Any], user: str) -> Dict[str, Any]
     return _workflow_categories_public(user)
 
 
-def _credential_ref(user: str, system_id: str) -> str:
-    digest = hashlib.sha256(f"{user}:{system_id}".encode("utf-8")).hexdigest()[:20]
-    return f"custom:web-business-{digest}"
+def _credential_ref(system_id: str) -> str:
+    digest = hashlib.sha256(f"shared:{system_id}".encode("utf-8")).hexdigest()[:20]
+    return f"custom:web-business-shared-{digest}"
 
 
 def _write_credentials(profile: SystemProfile, secret: Dict[str, str]) -> None:
@@ -380,7 +419,9 @@ def _credentials_match(auth_type: str, credentials: Dict[str, str]) -> bool:
 
 def _public_profile(profile: SystemProfile) -> Dict[str, Any]:
     configured = bool(_read_credentials(profile)) or profile.credential.auth_type == "none"
-    return profile.to_public_dict(credential_configured=configured)
+    result = profile.to_public_dict(credential_configured=configured)
+    result["discovery_job"] = latest_job(profile.id)
+    return result
 
 
 def _manual_operation(args: Dict[str, Any], profile: SystemProfile) -> OperationDefinition:
@@ -441,9 +482,9 @@ def _prepare_registration(
     except (TypeError, ValueError):
         raise ValueError("timeout_seconds must be an integer") from None
 
-    profiles = _user_profiles(user)
+    profiles = _shared_profiles()
     existing = profiles.get(system_id)
-    provider = existing.credential.provider if existing else _credential_ref(user, system_id)
+    provider = existing.credential.provider if existing else _credential_ref(system_id)
     identity_changed = bool(existing and (
         existing.connector_type != connector_type
         or existing.base_url != base_url
@@ -531,11 +572,11 @@ def _commit_registration(
     if credentials_changed:
         _write_credentials(profile, secret)
     try:
-        profiles = _user_profiles(user)
+        profiles = _shared_profiles()
         if existing is None and profile.id in profiles:
             raise ValueError("system_id was registered concurrently; use a new system_id")
         profiles[profile.id] = profile
-        _save_user_profiles(user, profiles)
+        _save_shared_profiles(profiles)
     except Exception:
         if credentials_changed:
             try:
@@ -600,28 +641,27 @@ def _register_and_discover(args: Dict[str, Any], user: str) -> Dict[str, Any]:
 
 def _delete(args: Dict[str, Any], user: str) -> Dict[str, Any]:
     system_id = str(args.get("system_id") or "").strip()
-    profiles = _user_profiles(user)
+    job = latest_job(system_id)
+    if job and job.get("status") in {"queued", "running", "cancelling"}:
+        raise ValueError("business system discovery is still running; stop it before deletion")
+    profiles = _shared_profiles()
     profile = profiles.get(system_id)
     if profile is None:
         raise ValueError("business system not found")
-    referenced_by = [
-        workflow.name
-        for workflow in _user_workflows(user).values()
-        if any(step.system_id == system_id for step in workflow.steps)
-    ]
-    if referenced_by:
+    reference_count = _workflow_reference_count(system_id)
+    if reference_count:
+        workflow_label = "workflow" if reference_count == 1 else "workflows"
         raise ValueError(
-            "business system is referenced by workflows: "
-            + ", ".join(referenced_by[:10])
+            f"business system is referenced by {reference_count} personal {workflow_label}"
         )
     profiles.pop(system_id)
-    _save_user_profiles(user, profiles)
+    _save_shared_profiles(profiles)
     _delete_credentials(profile)
     return {"deleted": system_id}
 
 
 def _profile(args: Dict[str, Any], user: str) -> tuple[Dict[str, SystemProfile], SystemProfile]:
-    profiles = _user_profiles(user)
+    profiles = _shared_profiles()
     system_id = str(args.get("system_id") or "").strip()
     profile = profiles.get(system_id)
     if profile is None:
@@ -641,9 +681,169 @@ def _discover(args: Dict[str, Any], user: str) -> Dict[str, Any]:
     if result.connector_config:
         profile.connector_config = dict(result.connector_config)
     profiles[profile.id] = profile
-    _save_user_profiles(user, profiles)
+    _save_shared_profiles(profiles)
     operations = [item.to_dict() for item in result.catalog.operations]
     return {"system_id": profile.id, "source": result.source, "count": len(operations), "operations": operations}
+
+
+def _commit_discovery_result(
+    expected: SystemProfile,
+    result,
+    operations: list[OperationDefinition],
+) -> None:
+    with _STORE_LOCK:
+        profiles = _shared_profiles()
+        current = profiles.get(expected.id)
+        if current is None:
+            raise ValueError("business system was deleted while discovery was running")
+        if (
+            current.base_url != expected.base_url
+            or current.connector_type != expected.connector_type
+            or current.credential.auth_type != expected.credential.auth_type
+        ):
+            raise ValueError("business system connection changed while discovery was running")
+        current.operation_catalog = OperationCatalog(
+            operations=operations,
+            source=result.source,
+        )
+        if result.connector_config:
+            current.connector_config = dict(result.connector_config)
+        store = _read_store()
+        raw_profiles = store.get(_SHARED_PROFILE_KEY)
+        if not isinstance(raw_profiles, dict):
+            raw_profiles = {}
+        raw_profiles[current.id] = current.to_storage_dict()
+        store[_SHARED_PROFILE_KEY] = raw_profiles
+        _write_store(store)
+
+
+def _validate_discovery_result(
+    profile: SystemProfile,
+    result,
+    update,
+    cancelled,
+) -> tuple[list[OperationDefinition], Dict[str, Any]]:
+    validation_profile = replace(
+        profile,
+        connector_config=dict(result.connector_config or profile.connector_config),
+        operation_catalog=result.catalog,
+    )
+    connector = get_connector(validation_profile.connector_type)
+    credentials = _read_credentials(validation_profile)
+    validated: list[OperationDefinition] = []
+    rejected = 0
+    total = max(1, len(result.catalog.operations))
+    for index, operation in enumerate(result.catalog.operations):
+        if cancelled():
+            from .jobs import DiscoveryCancelled
+
+            raise DiscoveryCancelled("business discovery cancelled")
+        update(
+            phase="validating",
+            progress=min(94, 78 + int(index / total * 16)),
+            message=f"正在验证只读接口（{index + 1}/{total}）",
+            metrics={
+                "candidate_operations": len(result.catalog.operations),
+                "validated_operations": len(validated),
+                "rejected_operations": rejected,
+            },
+        )
+        try:
+            params = _query_params(validation_profile, operation, "近七天数据", {})
+            called = connector.call(
+                validation_profile,
+                credentials,
+                operation,
+                params,
+            )
+            if called.data is None:
+                raise ConnectorError("operation returned no readable data")
+        except (ConnectorError, TypeError, ValueError):
+            rejected += 1
+            continue
+        validated.append(replace(
+            operation,
+            rows_path=called.rows_path or operation.rows_path,
+            response_fields=tuple(called.fields) or operation.response_fields,
+            confidence=max(0.97, operation.confidence),
+            evidence=tuple(dict.fromkeys(operation.evidence + ("受控只读请求验证通过",))),
+        ))
+    report = dict(result.report or {})
+    report.update({
+        "validated_operations": len(validated),
+        "rejected_operations": rejected,
+    })
+    return validated, report
+
+
+def _start_discovery(args: Dict[str, Any], user: str) -> Dict[str, Any]:
+    _profiles, registered = _profile(args, user)
+    source_hint = str(args.get("openapi_path") or "").strip()
+
+    def runner(update, cancelled):
+        _current_profiles, profile = _profile({"system_id": registered.id}, user)
+        connector = get_connector(profile.connector_type)
+        discovered = connector.discover(
+            profile,
+            _read_credentials(profile),
+            source_hint=source_hint,
+            progress=update,
+            cancelled=cancelled,
+        )
+        validated, report = _validate_discovery_result(
+            profile,
+            discovered,
+            update,
+            cancelled,
+        )
+        if not validated:
+            raise ConnectorError("automatic discovery found candidates, but none passed read-only validation")
+        update(
+            phase="publishing",
+            progress=96,
+            message="正在发布已验证的业务操作",
+            metrics={
+                "candidate_operations": len(discovered.catalog.operations),
+                "validated_operations": len(validated),
+                "rejected_operations": report.get("rejected_operations") or 0,
+            },
+        )
+        _commit_discovery_result(profile, discovered, validated)
+        rejected = int(report.get("rejected_operations") or 0)
+        return {
+            "status": "partial" if rejected else "completed",
+            "source": discovered.source,
+            "operation_count": len(validated),
+            "report": report,
+            "message": (
+                f"自动发现完成，已发布 {len(validated)} 个只读业务操作"
+                + (f"，跳过 {rejected} 个未通过验证的候选" if rejected else "")
+            ),
+        }
+
+    return {"job": start_job(registered.id, runner)}
+
+
+def _register_and_start_discovery(args: Dict[str, Any], user: str) -> Dict[str, Any]:
+    saved = _register(args, user)
+    started = _start_discovery({
+        "system_id": saved["system"]["id"],
+        "openapi_path": str(args.get("openapi_path") or "").strip(),
+    }, user)
+    return {**saved, **started}
+
+
+def _list_discovery_jobs(args: Dict[str, Any]) -> Dict[str, Any]:
+    system_id = str(args.get("system_id") or "").strip()
+    return {"jobs": list_jobs(system_id=system_id)}
+
+
+def _get_discovery_job(args: Dict[str, Any]) -> Dict[str, Any]:
+    return {"job": get_job(str(args.get("job_id") or "").strip())}
+
+
+def _cancel_discovery_job(args: Dict[str, Any]) -> Dict[str, Any]:
+    return {"job": cancel_job(str(args.get("job_id") or "").strip())}
 
 
 def _save_operation(args: Dict[str, Any], user: str) -> Dict[str, Any]:
@@ -652,15 +852,15 @@ def _save_operation(args: Dict[str, Any], user: str) -> Dict[str, Any]:
     profile.operation_catalog.source = "manual"
     profile.operation_catalog.upsert(operation)
     profiles[profile.id] = profile
-    _save_user_profiles(user, profiles)
+    _save_shared_profiles(profiles)
     return {"system_id": profile.id, "operation": operation.to_dict()}
 
 
 def _call(args: Dict[str, Any], user: str) -> Dict[str, Any]:
-    profiles, profile = _profile(args, user)
+    _profiles, profile = _profile(args, user)
     operation_id = str(args.get("operation_id") or "").strip()
     operation = profile.operation_catalog.get(operation_id)
-    if operation is None or operation.method != "GET":
+    if operation is None or operation.method not in {"GET", "POST"}:
         raise ValueError("read-only operation not found")
     params = args.get("params") or {}
     if not isinstance(params, dict):
@@ -685,9 +885,6 @@ def _call(args: Dict[str, Any], user: str) -> Dict[str, Any]:
                 " ".join(result.fields),
             ),
         )
-        profile.operation_catalog.upsert(operation)
-        profiles[profile.id] = profile
-        _save_user_profiles(user, profiles)
     query = str(args.get("query") or operation.summary or operation.id).strip()
     return {
         "system_id": profile.id,
@@ -709,7 +906,7 @@ def _test_connection(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         raise ValueError("business system has no discovered or manually configured read-only operations")
     operation_id = str(args.get("operation_id") or "").strip()
     operation = profile.operation_catalog.get(operation_id) if operation_id else operations[0]
-    if operation is None or operation.method != "GET":
+    if operation is None or operation.method not in {"GET", "POST"}:
         raise ValueError("read-only operation not found")
     overrides = args.get("params") or {}
     if not isinstance(overrides, dict):
@@ -833,6 +1030,8 @@ def _query_params(
             params[parameter.name] = 200
         elif role == "system_id":
             params[parameter.name] = profile.id
+        elif parameter.example is not None:
+            params[parameter.name] = parameter.example
         elif parameter.required:
             raise ValueError(f"discovered operation requires an unresolved parameter: {parameter.name}")
     return params
@@ -868,20 +1067,11 @@ def _workflow_step_candidate(
 
 
 def _auto_query(args: Dict[str, Any], user: str) -> Dict[str, Any]:
-    profiles, profile = _profile(args, user)
-    refreshed = False
-    if args.get("refresh_discovery") is True or not profile.operation_catalog.operations:
-        discovery = get_connector(profile.connector_type).discover(
-            profile,
-            _read_credentials(profile),
-            source_hint=str(args.get("openapi_path") or "").strip(),
-        )
-        profile.operation_catalog = discovery.catalog
-        if discovery.connector_config:
-            profile.connector_config = dict(discovery.connector_config)
-        profiles[profile.id] = profile
-        _save_user_profiles(user, profiles)
-        refreshed = True
+    _profiles, profile = _profile(args, user)
+    if args.get("refresh_discovery") is True:
+        raise ValueError("only administrators can rediscover shared business systems")
+    if not profile.operation_catalog.operations:
+        raise ValueError("business system has no configured read-only operations; contact an administrator")
     query = str(args.get("query") or "").strip()
     if not query:
         raise ValueError("query is required for auto_query")
@@ -898,7 +1088,7 @@ def _auto_query(args: Dict[str, Any], user: str) -> Dict[str, Any]:
     return {
         **called,
         "query": query,
-        "discovery_refreshed": refreshed,
+        "discovery_refreshed": False,
         "selected_operation": operation.to_dict(),
         "resolved_params": params,
         "workflow_step": _workflow_step_candidate(profile, operation, query, params),
@@ -1018,7 +1208,7 @@ def _workflow_default_days(steps: tuple[WorkflowStep, ...]) -> int:
 def _validate_workflow_steps(raw_steps: Any, user: str) -> tuple[WorkflowStep, ...]:
     if not isinstance(raw_steps, list) or not raw_steps:
         raise ValueError("a completed business query is required")
-    profiles = _user_profiles(user)
+    profiles = _shared_profiles()
     steps = []
     for raw in raw_steps[:20]:
         step = WorkflowStep.from_dict(raw)
@@ -1213,7 +1403,7 @@ def _run_workflow(args: Dict[str, Any], user: str) -> Dict[str, Any]:
     if workflow is None:
         raise ValueError("business workflow not found")
     inputs = _validate_workflow_inputs(workflow, args.get("workflow_inputs"))
-    profiles = _user_profiles(user)
+    profiles = _shared_profiles()
     rows: list[Dict[str, Any]] = []
     step_results = []
     failures = []
@@ -1313,22 +1503,34 @@ def _export(args: Dict[str, Any], user: str) -> Dict[str, Any]:
     }
 
 
-def _handle(args: Dict[str, Any], **_kwargs) -> str:
+def _handle(args: Dict[str, Any], *, admin_authorized: bool = False, **_kwargs) -> str:
     user = _current_user()
     if not user:
         return json.dumps({"success": False, "error": "业务系统工具需要已登录的网页用户"}, ensure_ascii=False)
     action = str(args.get("action") or "").strip()
     try:
+        if action in _MANAGEMENT_ACTIONS and not admin_authorized:
+            raise ValueError("administrator permission is required for business system management")
         if action == "register_system":
             result = _register(args, user)
         elif action == "register_and_discover":
             result = _register_and_discover(args, user)
+        elif action == "register_and_start_discovery":
+            result = _register_and_start_discovery(args, user)
         elif action == "list_systems":
-            result = {"systems": [_public_profile(item) for item in _user_profiles(user).values()]}
+            result = {"systems": [_public_profile(item) for item in _shared_profiles().values()]}
         elif action == "delete_system":
             result = _delete(args, user)
         elif action == "discover_openapi":
             result = _discover(args, user)
+        elif action == "start_discovery":
+            result = _start_discovery(args, user)
+        elif action == "list_discovery_jobs":
+            result = _list_discovery_jobs(args)
+        elif action == "get_discovery_job":
+            result = _get_discovery_job(args)
+        elif action == "cancel_discovery_job":
+            result = _cancel_discovery_job(args)
         elif action == "list_operations":
             _profiles, profile = _profile(args, user)
             result = {
@@ -1382,13 +1584,13 @@ BUSINESS_SYSTEM_SCHEMA = {
     "function": {
         "name": "business_system",
         "description": (
-            "调用当前用户已在网页中安全连接的异构业务 REST 系统。优先使用 auto_query 根据自然语言要求"
-            "受控发现 OpenAPI 或真实网页只读请求、选择接口、解析时间参数并查询数据；"
+            "调用管理员已配置并向所有登录用户开放的异构业务 REST 系统。优先使用 auto_query 根据自然语言要求"
+            "从已确认的只读接口目录选择接口、解析时间参数并查询数据；"
             "也可列出目录、执行已知只读操作、运行当前用户已保存的工作流并生成 Excel。"
             "运行已选择的业务工作流 Skill 时必须使用 run_workflow，不得重新发现或改选接口。"
             "凭据不会暴露给模型，调用时只使用 system_id 或 workflow_id；"
-            "不得在回答中复述密码、Token 或 API Key。自动发现只允许工具内部执行同源、限量、只读的标准文档和"
-            "浏览器网络证据采集，不得改用其他工具猜测路径、端口或子域名。"
+            "不得在回答中复述密码、Token 或 API Key。目录缺失或失效时应提示用户联系管理员，"
+            "不得改用其他工具猜测路径、端口或子域名。"
         ),
         "parameters": {
             "type": "object",
@@ -1401,14 +1603,12 @@ BUSINESS_SYSTEM_SCHEMA = {
                     ],
                 },
                 "system_id": {"type": "string", "description": "稳定的系统 ID，例如 plant-a。"},
-                "openapi_path": {"type": "string", "description": "同一系统域名下的 OpenAPI JSON 路径。"},
                 "operation_id": {
                     "type": "string",
                     "description": "已发现的只读操作 ID。",
                 },
                 "params": {"type": "object", "additionalProperties": True},
                 "query": {"type": "string", "description": "用户的自然语言数据要求，供 auto_query 选择接口和解析参数。"},
-                "refresh_discovery": {"type": "boolean"},
                 "workflow_id": {"type": "string", "description": "当前用户已保存的业务工作流 ID。"},
                 "workflow_inputs": {
                     "type": "object",

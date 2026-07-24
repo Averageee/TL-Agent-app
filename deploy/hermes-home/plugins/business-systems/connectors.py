@@ -6,6 +6,7 @@ import json
 import re
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, Iterator
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
@@ -13,6 +14,8 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 import httpx
 
 from .discovery import discover_with_browser, find_row_list, response_fields, semantic_tags
+from .discovery_common import allowed_origins, url_origin
+from .jobs import DiscoveryCancelled
 from .models import (
     ConnectorCallResult,
     DiscoveryResult,
@@ -55,6 +58,8 @@ class BusinessConnector(ABC):
         credentials: Dict[str, str],
         *,
         source_hint: str = "",
+        progress=None,
+        cancelled=None,
     ) -> DiscoveryResult:
         """Discover supported read-only operations."""
 
@@ -89,10 +94,9 @@ def _same_origin_url(profile: SystemProfile, path: str) -> str:
         url = candidate
     else:
         url = urljoin(f"{base}/", candidate.lstrip("/"))
-    base_parts = urlsplit(base)
     parts = urlsplit(url)
-    if parts.scheme != base_parts.scheme or parts.netloc != base_parts.netloc:
-        raise ConnectorError("operation URL must stay on the registered system origin")
+    if url_origin(url) not in allowed_origins(profile):
+        raise ConnectorError("operation URL must stay on the registered system or trusted API origin")
     return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
 
 
@@ -143,6 +147,19 @@ class RestJsonConnector(BusinessConnector):
     def validate_profile(self, profile: SystemProfile) -> None:
         if normalize_http_base_url(profile.base_url) != profile.base_url:
             raise ConnectorError("base_url must be normalized")
+        api_origins = profile.connector_config.get("api_origins") or []
+        if not isinstance(api_origins, list) or len(api_origins) > 5:
+            raise ConnectorError("api_origins must be a list with at most 5 exact origins")
+        for value in api_origins:
+            parsed = urlsplit(str(value or ""))
+            if (
+                url_origin(str(value or "")) != str(value or "").rstrip("/")
+                or parsed.username
+                or parsed.password
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ConnectorError("api_origins entries must be exact http(s) origins")
         header = str(profile.connector_config.get("api_key_header") or "X-API-Key")
         if profile.credential.auth_type == "api_key" and not re.fullmatch(r"[A-Za-z0-9-]{1,80}", header):
             raise ConnectorError("invalid API key header name")
@@ -230,10 +247,19 @@ class RestJsonConnector(BusinessConnector):
         credentials: Dict[str, str],
         path: str,
         params: Dict[str, Any] | None = None,
+        *,
+        method: str = "GET",
+        body: Dict[str, Any] | None = None,
+        request_encoding: str = "",
     ) -> tuple[int, Any]:
         url = _same_origin_url(profile, path)
         with self._client(profile, credentials) as client:
-            with client.stream("GET", url, params=params or {}) as response:
+            request_kwargs: Dict[str, Any] = {"params": params or {}}
+            if method == "POST" and request_encoding == "form":
+                request_kwargs["data"] = body or {}
+            elif method == "POST":
+                request_kwargs["json"] = body or {}
+            with client.stream(method, url, **request_kwargs) as response:
                 chunks = []
                 total = 0
                 for chunk in response.iter_bytes():
@@ -255,6 +281,8 @@ class RestJsonConnector(BusinessConnector):
         credentials: Dict[str, str],
         *,
         source_hint: str = "",
+        progress=None,
+        cancelled=None,
     ) -> DiscoveryResult:
         candidates = []
         if source_hint.strip():
@@ -266,76 +294,172 @@ class RestJsonConnector(BusinessConnector):
         document = None
         source = ""
         errors = []
-        for candidate in dict.fromkeys(candidates):
-            try:
-                _, loaded = self._request_json(profile, credentials, candidate)
-            except ConnectorError as exc:
-                errors.append(f"{candidate}: {exc}")
-                continue
-            if isinstance(loaded, dict) and isinstance(loaded.get("paths"), dict):
-                document = loaded
-                source = candidate
-                break
-        if document is None:
-            try:
-                return discover_with_browser(profile, credentials)
-            except (RuntimeError, ValueError) as exc:
-                details = "; ".join(errors[:3])
-                raise ConnectorError(
-                    f"controlled discovery found no readable operations; OpenAPI: {details}; browser: {exc}"
-                ) from exc
-
-        operations = []
-        used = set()
-        for path, path_item in document["paths"].items():
-            if not isinstance(path_item, dict) or not isinstance(path_item.get("get"), dict):
-                continue
-            spec = path_item["get"]
-            base_id = str(spec.get("operationId") or f"get-{path}").strip()
-            operation_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", base_id).strip("-")[:96]
-            if not operation_id or operation_id in used:
-                operation_id = f"operation-{len(operations) + 1}"
-            used.add(operation_id)
-            raw_parameters = list(path_item.get("parameters") or []) + list(spec.get("parameters") or [])
-            parameters = []
-            for parameter in raw_parameters:
-                if not isinstance(parameter, dict) or parameter.get("in") not in {"path", "query"}:
+        if progress is not None:
+            progress(phase="probing_docs", progress=10, message="正在探测 OpenAPI 与 Swagger 文档")
+        form_login_pending = (
+            profile.credential.auth_type == "form"
+            and not str(profile.connector_config.get("login_path") or "").strip()
+        )
+        if form_login_pending:
+            errors.append("skipped until browser discovery learns the form login template")
+        else:
+            for candidate in dict.fromkeys(candidates):
+                try:
+                    _, loaded = self._request_json(profile, credentials, candidate)
+                except ConnectorError as exc:
+                    errors.append(f"{candidate}: {exc}")
                     continue
-                name = str(parameter.get("name") or "").strip()
-                if name:
-                    schema = parameter.get("schema") if isinstance(parameter.get("schema"), dict) else {}
-                    parameters.append(OperationParameter(
-                        name=name[:80],
-                        location=str(parameter.get("in")),
-                        required=bool(parameter.get("required")),
-                        description=str(parameter.get("description") or "")[:240],
-                        value_format=str(schema.get("format") or schema.get("type") or "")[:64],
-                    ))
-            response_schema = ""
-            responses = spec.get("responses") if isinstance(spec.get("responses"), dict) else {}
-            for response in responses.values():
-                content = response.get("content") if isinstance(response, dict) else {}
-                json_content = content.get("application/json") if isinstance(content, dict) else {}
-                schema = json_content.get("schema") if isinstance(json_content, dict) else {}
-                if isinstance(schema, dict):
-                    response_schema = json.dumps(schema, ensure_ascii=False)[:4000]
+                if isinstance(loaded, dict) and isinstance(loaded.get("paths"), dict):
+                    document = loaded
+                    source = candidate
                     break
-            summary = str(spec.get("summary") or spec.get("description") or operation_id)[:240]
-            operations.append(OperationDefinition(
-                id=operation_id,
-                method="GET",
-                path=str(path)[:500],
-                summary=summary,
-                parameters=tuple(parameters[:40]),
-                source="openapi",
-                tags=semantic_tags(summary, str(path), response_schema),
-                confidence=1.0,
-            ))
-            if len(operations) >= 100:
-                break
+
+        openapi_operations = []
+        used = set()
+        if document is not None:
+            for path, path_item in document["paths"].items():
+                if not isinstance(path_item, dict):
+                    continue
+                for method in ("get", "post"):
+                    spec = path_item.get(method)
+                    if not isinstance(spec, dict):
+                        continue
+                    summary_text = str(spec.get("summary") or spec.get("description") or "")
+                    if method == "post" and not re.search(
+                        r"query|search|list|report|data|查询|搜索|列表|报表|数据",
+                        summary_text,
+                        re.IGNORECASE,
+                    ):
+                        continue
+                    base_id = str(spec.get("operationId") or f"{method}-{path}").strip()
+                    operation_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", base_id).strip("-")[:96]
+                    if not operation_id or operation_id in used:
+                        operation_id = f"operation-{len(openapi_operations) + 1}"
+                    used.add(operation_id)
+                    raw_parameters = list(path_item.get("parameters") or []) + list(spec.get("parameters") or [])
+                    parameters = []
+                    for parameter in raw_parameters:
+                        if not isinstance(parameter, dict) or parameter.get("in") not in {"path", "query"}:
+                            continue
+                        name = str(parameter.get("name") or "").strip()
+                        if name:
+                            schema = parameter.get("schema") if isinstance(parameter.get("schema"), dict) else {}
+                            parameters.append(OperationParameter(
+                                name=name[:80],
+                                location=str(parameter.get("in")),
+                                required=bool(parameter.get("required")),
+                                description=str(parameter.get("description") or "")[:240],
+                                value_format=str(schema.get("format") or schema.get("type") or "")[:64],
+                                example=schema.get("example", schema.get("default")),
+                            ))
+                    request_encoding = ""
+                    request_body = spec.get("requestBody") if isinstance(spec.get("requestBody"), dict) else {}
+                    content = request_body.get("content") if isinstance(request_body, dict) else {}
+                    for content_type, body_spec in (content.items() if isinstance(content, dict) else []):
+                        if content_type not in {"application/json", "application/x-www-form-urlencoded"}:
+                            continue
+                        schema = body_spec.get("schema") if isinstance(body_spec, dict) else {}
+                        properties = schema.get("properties") if isinstance(schema, dict) else {}
+                        required = set(schema.get("required") or []) if isinstance(schema, dict) else set()
+                        for name, property_schema in (properties.items() if isinstance(properties, dict) else []):
+                            value = property_schema if isinstance(property_schema, dict) else {}
+                            parameters.append(OperationParameter(
+                                name=str(name)[:80],
+                                location="body",
+                                required=name in required,
+                                description=str(value.get("description") or "")[:240],
+                                value_format=str(value.get("format") or value.get("type") or "")[:64],
+                                example=value.get("example", value.get("default")),
+                            ))
+                        request_encoding = "form" if "urlencoded" in content_type else "json"
+                        break
+                    response_schema = ""
+                    responses = spec.get("responses") if isinstance(spec.get("responses"), dict) else {}
+                    for response in responses.values():
+                        response_content = response.get("content") if isinstance(response, dict) else {}
+                        json_content = response_content.get("application/json") if isinstance(response_content, dict) else {}
+                        schema = json_content.get("schema") if isinstance(json_content, dict) else {}
+                        if isinstance(schema, dict):
+                            response_schema = json.dumps(schema, ensure_ascii=False)[:4000]
+                            break
+                    summary = summary_text or operation_id
+                    openapi_operations.append(OperationDefinition(
+                        id=operation_id,
+                        method=method.upper(),
+                        path=str(path)[:500],
+                        summary=summary[:240],
+                        parameters=tuple(parameters[:40]),
+                        source="openapi",
+                        tags=semantic_tags(summary, str(path), response_schema),
+                        confidence=0.98,
+                        request_encoding=request_encoding,
+                        evidence=(f"OpenAPI：{source}",),
+                    ))
+                    if len(openapi_operations) >= 100:
+                        break
+                if len(openapi_operations) >= 100:
+                    break
+
+        browser_result = None
+        try:
+            browser_result = discover_with_browser(
+                profile,
+                credentials,
+                progress=progress,
+                cancelled=cancelled,
+            )
+        except DiscoveryCancelled:
+            raise
+        except (RuntimeError, ValueError) as exc:
+            errors.append(f"Playwright: {exc}")
+
+        merged: Dict[tuple[str, str], OperationDefinition] = {
+            (item.method, item.path): item for item in openapi_operations
+        }
+        if browser_result is not None:
+            for item in browser_result.catalog.operations:
+                key = (item.method, item.path)
+                documented = merged.get(key)
+                if documented is None:
+                    merged[key] = item
+                    continue
+                parameters = {
+                    (parameter.location, parameter.name): parameter
+                    for parameter in documented.parameters
+                }
+                parameters.update({
+                    (parameter.location, parameter.name): parameter
+                    for parameter in item.parameters
+                })
+                merged[key] = replace(
+                    item,
+                    id=documented.id,
+                    summary=documented.summary or item.summary,
+                    parameters=tuple(parameters.values())[:40],
+                    source="openapi+playwright",
+                    confidence=1.0,
+                    evidence=tuple(dict.fromkeys(documented.evidence + item.evidence)),
+                )
+        operations = list(merged.values())[:100]
+        if not operations:
+            details = "; ".join(errors[:4])
+            raise ConnectorError(f"automatic discovery found no readable operations: {details}")
+        connector_config = (
+            browser_result.connector_config if browser_result is not None
+            else dict(profile.connector_config)
+        )
+        report = dict(browser_result.report) if browser_result is not None else {}
+        report["openapi_operations"] = len(openapi_operations)
+        source_label = (
+            "openapi+playwright" if openapi_operations and browser_result is not None
+            else "playwright-network" if browser_result is not None
+            else f"openapi:{source}"
+        )
         return DiscoveryResult(
-            source=source,
-            catalog=OperationCatalog(operations=operations, source=f"openapi:{source}"),
+            source=source_label,
+            catalog=OperationCatalog(operations=operations, source=source_label),
+            connector_config=connector_config,
+            report=report,
         )
 
     def call(
@@ -345,15 +469,34 @@ class RestJsonConnector(BusinessConnector):
         operation: OperationDefinition,
         params: Dict[str, Any],
     ) -> ConnectorCallResult:
-        if operation.method != "GET":
-            raise ConnectorError("only read-only GET operations are supported")
+        if operation.method not in {"GET", "POST"}:
+            raise ConnectorError("only verified read-only GET/POST operations are supported")
         path = operation.path
         remaining = dict(params)
         for name in re.findall(r"\{([^{}]+)\}", path):
             if name not in remaining:
                 raise ConnectorError(f"missing path parameter: {name}")
             path = path.replace(f"{{{name}}}", quote(str(remaining.pop(name)), safe=""))
-        _, loaded = self._request_json(profile, credentials, path, remaining)
+        query_params = {
+            parameter.name: remaining.pop(parameter.name)
+            for parameter in operation.parameters
+            if parameter.location == "query" and parameter.name in remaining
+        }
+        body_params = {
+            parameter.name: remaining.pop(parameter.name)
+            for parameter in operation.parameters
+            if parameter.location == "body" and parameter.name in remaining
+        }
+        query_params.update(remaining)
+        _, loaded = self._request_json(
+            profile,
+            credentials,
+            path,
+            query_params,
+            method=operation.method,
+            body=body_params,
+            request_encoding=operation.request_encoding,
+        )
         inferred_rows_path = operation.rows_path
         selected = _dig(loaded, inferred_rows_path) if inferred_rows_path else loaded
         if not inferred_rows_path:
@@ -362,18 +505,37 @@ class RestJsonConnector(BusinessConnector):
                 selected = inferred_rows
         page_parameter = next((
             parameter.name for parameter in operation.parameters
-            if parameter.location == "query"
+            if parameter.location in {"query", "body"}
             and parameter.name.lower().replace("_", "") in {"page", "pageno", "currentpage"}
         ), "")
         total = _total_count(loaded)
         if isinstance(selected, list) and page_parameter and total and len(selected) < min(total, _MAX_RESULT_ROWS):
             combined = list(selected)
-            page = max(1, int(remaining.get(page_parameter) or 1))
+            page = max(1, int(params.get(page_parameter) or 1))
             while len(combined) < min(total, _MAX_RESULT_ROWS):
                 page += 1
-                next_params = dict(remaining)
+                next_params = dict(params)
                 next_params[page_parameter] = page
-                _, next_loaded = self._request_json(profile, credentials, path, next_params)
+                next_query = {
+                    parameter.name: next_params.pop(parameter.name)
+                    for parameter in operation.parameters
+                    if parameter.location == "query" and parameter.name in next_params
+                }
+                next_body = {
+                    parameter.name: next_params.pop(parameter.name)
+                    for parameter in operation.parameters
+                    if parameter.location == "body" and parameter.name in next_params
+                }
+                next_query.update(next_params)
+                _, next_loaded = self._request_json(
+                    profile,
+                    credentials,
+                    path,
+                    next_query,
+                    method=operation.method,
+                    body=next_body,
+                    request_encoding=operation.request_encoding,
+                )
                 next_rows = _dig(next_loaded, inferred_rows_path) if inferred_rows_path else None
                 if not isinstance(next_rows, list) or not next_rows:
                     break

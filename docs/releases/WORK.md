@@ -1,5 +1,24 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-23：业务系统后台统一配置（✅ 已部署）
+
+- 业务系统连接从用户级配置迁移为管理后台统一配置；`business_systems.json` 使用 `$shared` 保存平台级系统目录，所有已登录用户复用现有自然语言只读查询链路，个人 WorkflowRecipe 继续按工号隔离。
+- 普通用户和模型只能列出、查询及运行个人 Workflow；登记、删除、重新发现、保存目录和测试连接同时受网关管理员登录态与插件服务端授权保护，普通 `auto_query` 不再修改共享目录。
+- 用户端移除“业务系统”入口，后台新增 `/admin/business-systems` 管理页；唯一一次前端构建通过（619 模块），最终资源为 `index-CFUQm9FB.js` / `index-Bq4Q1eDa.css` / `answerChartRuntime-CvBwvmlO.js`。
+- 生产 8 个既有连接无冲突迁入共享目录，凭据无明文输出地迁移到共享 Provider；最小备份位于 `/usr/local/lib/agent-deploy/backups/shared-business-systems-20260723-182220`。
+- 生产 `py_compile` 通过，插件与网关专项测试最终为 `16 passed`、`21 passed`；前后端源码、运行时插件和前端资源已部署，gateway 本轮只重启一次，nginx 未修改或 reload。
+- 最终 gateway/nginx active，gateway PID `3520732`、`NRestarts=0` 且重启后无 error；首页与 `/health` 为 200、未登录 `/api/auth/me` 为 401，新 JS/CSS 为 200 且 MIME 正确，生产浏览器控制台无 warning/error。
+
+## 2026-07-23：业务系统传统表单登录发现修复（✅ 已部署）
+
+- 修复“网页账号密码”只稳定支持同页 SPA 登录的问题：传统 POST 表单整页导航后会重新校验同源并安装网络捕获器，继续发现登录后的安全 GET JSON 查询。
+- 登录提交前只保留无密 DOM 模板；同页 SPA 仍优先使用真实网络证据。跨域、写操作、非 JSON 和无对象数组响应继续拒绝，不扩大自动发现权限。
+- 首次表单登录发现跳过无法认证的 OpenAPI 重放，错误摘要不再重复显示 `form login has not been discovered yet`。
+- 失败信息增加无敏聚合诊断：页面导航、表单 action、安全点击及同源 GET/POST、2xx JSON、对象数组计数；不记录 URL、按钮文字、响应值、Header 值或凭据。
+- 生产 `py_compile` 和专项测试通过（`16 passed`），真实 Chromium 覆盖原有 SPA 与新增传统表单/Cookie 会话链路，诊断回归确认不泄露目标域名或响应值。
+- 后端源码、测试和运行时插件已部署，gateway 本轮只重启一次；前端与 nginx 未修改，未产生非 Git backup。
+- 最终 gateway/nginx active；gateway PID `3469575`、`NRestarts=0` 且重启后无 error，首页与 `/health` 为 200、未登录 `/api/auth/me` 为 401。
+
 ## 2026-07-23：个人 Skill 稳定录制与可读说明（✅ 已部署）
 
 - “保存为 Skill”升级为明确 Run 协议：原请求携带 `capture_workflow=true`；事后保存直接使用最近临时候选，缺失或过期时由用户确认后重新执行录制，不再作为普通对话处理。
@@ -1162,3 +1181,65 @@ WorkBuddy 式「专家」= **配置模板**（非常驻 Agent，运行时按配�
 - 后端源码、测试、运行时插件和前端资源已部署，gateway 只重启一次，nginx 未修改或 reload；未预写真实用户分类数据，未产生非 Git backup。
 - 生产浏览器确认新哈希资源生效、1280px 页面无横向溢出且控制台为空；受无登录会话和浏览器视口能力限制，未完成登录后分类弹窗的真实移动端交互验收。
 - 详见前后端 `docs/releases/2026-07-23-用户级业务工作流Skill稳定生成-v2.zh-CN.md`。
+
+---
+
+# 2026-07-24 后台业务系统列表滚动修复
+
+- 后台业务系统管理页建立独立列表滚动区域，系统数量超过首屏时可继续向下浏览，表头保持可见。
+- 页面使用纵向 flex 和 `min-height: 0` 分配剩余高度；720px 以下恢复整页滚动，避免窄屏表单挤占列表空间。
+- Vue SFC 解析、`git diff --check` 和本任务唯一一次前端构建均通过（619 模块）；生产资源为 `index-BmXUa4iS.js` / `index-6dZdis90.css` / `answerChartRuntime-CvBwvmlO.js`。
+- 仅前端源码与构建产物已部署；gateway 未重启，nginx 未修改或 reload，未产生非 Git backup。
+- 最终 gateway/nginx active，首页与 `/health` 为 200、未登录 `/api/auth/me` 为 401，新 JS/CSS 为 200 且 MIME 正确；生产入口已加载新哈希且浏览器控制台为空。
+- 验收浏览器没有管理员登录会话，未输入管理员凭据，因而未完成登录后真实列表滚动交互验收。
+- 详见前端 `docs/releases/2026-07-24-后台业务系统列表滚动修复-v1.zh-CN.md`。
+
+---
+
+# 2026-07-24 后台业务系统页头精简
+
+- 删除业务系统管理页内重复的标题、连接数量和顶部刷新栏，连接表单直接上移到标签栏下方。
+- 刷新按钮移动到连接表单与系统列表之间的右侧，刷新行为不变；列表独立滚动和 sticky 表头继续保留。
+- 本任务唯一一次前端构建通过（619 模块），生产资源为 `index-Dz84U9zg.js` / `index-WA0gbejo.css` / `answerChartRuntime-CvBwvmlO.js`。
+- 仅前端源码和构建产物已部署；gateway 未重启，nginx 未修改或 reload，未产生非 Git backup。
+- 最终 gateway/nginx active，首页与 `/health` 为 200、未登录 `/api/auth/me` 为 401，新 JS/CSS 为 200 且 MIME 正确；生产入口已加载新哈希且浏览器控制台为空。
+- 当前浏览器无管理员登录会话，未输入管理员凭据，未完成登录后页面的视觉交互验收。
+- 详见前端 `docs/releases/2026-07-24-后台业务系统页头精简-v2.zh-CN.md`。
+
+---
+
+# 2026-07-24 业务系统 Playwright 自动发现
+
+- 业务系统注册升级为异步自动发现：连接保存后由持久化任务执行 OpenAPI 探测、前端脚本分析、Playwright 页面探索、网络捕获、只读验证和高可信操作发布。
+- 支持现有五种认证和经过验证的 GET/POST 查询；操作目录新增 body 参数、请求编码、页面证据、可信度和接口依赖，前台自然语言继续复用 `business_system auto_query`。
+- 页面探索限制同源、页面数和动作数，自动跳过新增、编辑、删除、保存、审批、发布、上传、导入和启停；发现记录不持久化密码、Cookie、Token、API Key 或响应样例。
+- 后台注册页展示任务阶段、进度、结果和失败原因，支持停止与重新发现；刷新后从服务端任务记录恢复状态。
+- 新增复杂设备管理实验系统，覆盖表单登录、部门字典、POST 设备查询、分页、详情和禁止写操作；未使用 Graphify。
+- 后端最终专项测试 `47 passed`，真实 Playwright 集成测试 `3 passed`；前端唯一一次构建通过（619 模块），资源为 `index-CAGCp3L-.js` / `index-nKXGEzy6.css` / `answerChartRuntime-CvBwvmlO.js`。
+- 生产复用系统 Chrome，服务 venv 与测试 venv 安装 `playwright 1.61.0`；不修改 nginx、systemd 或运行配置，未产生非 Git backup。
+- 详见前后端 `docs/releases/2026-07-24-业务系统Playwright自动发现-v1.zh-CN.md`。
+
+---
+
+# 2026-07-24 后台业务系统列表空间扩展
+
+- 刷新按钮从表单与系统列表之间移到业务系统内容区右上角，不再单独占用一行高度。
+- 删除刷新按钮左侧贯穿内容区的连接表单上边框，保留表单底部与系统列表的分隔线。
+- 系统列表从状态提示下方直接开始，并取消页面底部 32px 内边距，以 flex 占满表单以下的剩余工作区；独立滚动和 sticky 表头保持不变。
+- 720px 以下刷新按钮恢复普通文档流，避免遮挡单列连接表单；刷新逻辑、系统数据、发现任务和后端接口未修改。
+- Vue SFC 解析、`git diff --check` 和本次线条微调唯一一次前端构建通过（619 模块）；资源为 `index-BrGV_m7r.js` / `index-D1ogBCOi.css` / `answerChartRuntime-CvBwvmlO.js`。
+- 仅发布前端源码、文档和可重建构建产物；gateway 不重启，nginx 不修改或 reload，不产生非 Git backup。
+- 详见前端 `docs/releases/2026-07-24-后台业务系统列表空间扩展-v1.zh-CN.md`。
+
+---
+
+# 2026-07-24 业务系统发现器模块化与 SPA 登录
+
+- Playwright 发现器拆为编排、公共解析、登录、网络证据、SPA 导航和操作推断六个模块，不再把新增能力继续堆进单文件；旧测试入口保持兼容。
+- 登录增加真实请求状态、响应、表单消失、应用壳和错误提示组合判定；学习无 `name` 输入框的真实请求字段、编码和嵌套 Token，pending 请求不再因前端路由跳转被误判成功。
+- SPA 导航支持 `menuitem/treeitem`、Element Plus 和 Ant Design 菜单；只信任成功登录请求实际访问的精确 API Origin，不扫描或猜测额外地址，全部写操作关键词继续拒绝。
+- 生产 `py_compile`、插件/任务测试 `18 passed`、真实 Chrome 集成 `4 passed`；新增场景覆盖页面/API 跨 Origin、CORS、错误 Content-Type JSON、菜单探索、查询重放和写请求零触发。
+- 长沙水务页面可访问，但 hermes 到其 API `112.28.134.194:8989` 的 TCP 连接 5 秒超时；登录请求 10 秒无响应，两次重新发现均未发布或覆盖操作，最终会明确报告 `login_request_pending`。
+- 系统目录和任务记录备份位于 `/usr/local/lib/agent-deploy/backups/business-discovery-spa-20260724-155123`；未修改凭据、nginx、systemd 或运行配置，未使用 Graphify。
+- 首次重启后的真实验收暴露跨 Origin 和 pending 误判，完成修复后需要第二次重启；nginx 不 reload。
+- 详见 `docs/releases/2026-07-24-业务系统发现器模块化与SPA登录-v1.zh-CN.md`。
