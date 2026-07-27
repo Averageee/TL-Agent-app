@@ -72,9 +72,14 @@ def test_discovery_job_can_be_cancelled_while_queued(tmp_path, monkeypatch):
     plugin = _load_plugin()
     jobs = sys.modules[f"{plugin.__name__}.jobs"]
 
+    terminal_statuses = []
     jobs._RUN_SLOT.acquire()
     try:
-        started = jobs.start_job("cancelled-system", lambda _update, _cancelled: {})
+        started = jobs.start_job(
+            "cancelled-system",
+            lambda _update, _cancelled: {},
+            on_terminal=terminal_statuses.append,
+        )
         cancelling = jobs.cancel_job(started["id"])
         assert cancelling["status"] == "cancelling"
     finally:
@@ -82,3 +87,4 @@ def test_discovery_job_can_be_cancelled_while_queued(tmp_path, monkeypatch):
 
     cancelled = _wait_for_terminal(jobs, started["id"])
     assert cancelled["status"] == "cancelled"
+    assert terminal_statuses == ["cancelled"]

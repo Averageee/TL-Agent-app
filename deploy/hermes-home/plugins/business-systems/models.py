@@ -322,6 +322,7 @@ class SystemProfile:
     connector_type: str
     base_url: str
     credential: CredentialRef
+    status: str = "active"
     verify_tls: bool = True
     timeout_seconds: int = 20
     connector_config: Dict[str, Any] = field(default_factory=dict)
@@ -330,12 +331,13 @@ class SystemProfile:
 
     def to_storage_dict(self) -> Dict[str, Any]:
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "id": self.id,
             "name": self.name,
             "connector_type": self.connector_type,
             "base_url": self.base_url,
             "credential": self.credential.to_dict(),
+            "status": self.status,
             "verify_tls": self.verify_tls,
             "timeout_seconds": self.timeout_seconds,
             "connector_config": dict(self.connector_config),
@@ -350,6 +352,7 @@ class SystemProfile:
             "connector_type": self.connector_type,
             "base_url": self.base_url,
             "auth_type": self.credential.auth_type,
+            "status": self.status,
             "api_key_header": str(self.connector_config.get("api_key_header") or ""),
             "verify_tls": self.verify_tls,
             "timeout_seconds": self.timeout_seconds,
@@ -392,6 +395,11 @@ class SystemProfile:
             connector_type=str(value.get("connector_type") or "rest_json")[:64],
             base_url=str(value.get("base_url") or ""),
             credential=credential,
+            status=(
+                str(value.get("status") or "active")
+                if str(value.get("status") or "active") in {"active", "provisioning"}
+                else "active"
+            ),
             verify_tls=value.get("verify_tls") is not False,
             timeout_seconds=max(3, min(120, int(value.get("timeout_seconds") or 20))),
             connector_config=dict(connector_config),

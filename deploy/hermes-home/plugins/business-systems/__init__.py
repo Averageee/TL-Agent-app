@@ -407,6 +407,54 @@ def _delete_credentials(profile: SystemProfile) -> None:
     clear_provider_auth(profile.credential.provider)
 
 
+def _same_connection(left: SystemProfile, right: SystemProfile) -> bool:
+    return (
+        left.id == right.id
+        and left.base_url == right.base_url
+        and left.connector_type == right.connector_type
+        and left.credential == right.credential
+    )
+
+
+def _remove_provisioning_profile(expected: SystemProfile) -> bool:
+    removed = None
+    with _STORE_LOCK:
+        profiles = _shared_profiles()
+        current = profiles.get(expected.id)
+        if (
+            current is None
+            or current.status != "provisioning"
+            or not _same_connection(current, expected)
+        ):
+            return False
+        store = _read_store()
+        raw_profiles = store.get(_SHARED_PROFILE_KEY)
+        if not isinstance(raw_profiles, dict):
+            raw_profiles = {}
+        raw_profiles.pop(current.id, None)
+        store[_SHARED_PROFILE_KEY] = raw_profiles
+        _write_store(store)
+        removed = current
+    try:
+        _delete_credentials(removed)
+    except Exception:
+        logger.error(
+            "Could not remove provisioning credentials system=%s",
+            removed.id,
+            exc_info=True,
+        )
+    return True
+
+
+def _reconcile_provisioning_profiles() -> None:
+    for profile in list(_shared_profiles().values()):
+        if profile.status != "provisioning":
+            continue
+        job = latest_job(profile.id)
+        if job is None or job.get("status") in {"failed", "cancelled"}:
+            _remove_provisioning_profile(profile)
+
+
 def _credentials_match(auth_type: str, credentials: Dict[str, str]) -> bool:
     if auth_type in {"basic", "form"}:
         return bool(credentials.get("username") and credentials.get("password"))
@@ -509,6 +557,7 @@ def _prepare_registration(
         connector_type=connector_type,
         base_url=base_url,
         credential=CredentialRef(provider=provider, auth_type=auth_type),
+        status=existing.status if existing is not None else "active",
         verify_tls=args.get("verify_tls") is not False,
         timeout_seconds=timeout_seconds,
         connector_config=connector_config,
@@ -660,12 +709,19 @@ def _delete(args: Dict[str, Any], user: str) -> Dict[str, Any]:
     return {"deleted": system_id}
 
 
-def _profile(args: Dict[str, Any], user: str) -> tuple[Dict[str, SystemProfile], SystemProfile]:
+def _profile(
+    args: Dict[str, Any],
+    user: str,
+    *,
+    allow_provisioning: bool = False,
+) -> tuple[Dict[str, SystemProfile], SystemProfile]:
     profiles = _shared_profiles()
     system_id = str(args.get("system_id") or "").strip()
     profile = profiles.get(system_id)
     if profile is None:
         raise ValueError("business system not found")
+    if profile.status != "active" and not allow_provisioning:
+        raise ValueError("business system is not active")
     return profiles, profile
 
 
@@ -706,6 +762,7 @@ def _commit_discovery_result(
             operations=operations,
             source=result.source,
         )
+        current.status = "active"
         if result.connector_config:
             current.connector_config = dict(result.connector_config)
         store = _read_store()
@@ -777,11 +834,15 @@ def _validate_discovery_result(
 
 
 def _start_discovery(args: Dict[str, Any], user: str) -> Dict[str, Any]:
-    _profiles, registered = _profile(args, user)
+    _profiles, registered = _profile(args, user, allow_provisioning=True)
     source_hint = str(args.get("openapi_path") or "").strip()
 
     def runner(update, cancelled):
-        _current_profiles, profile = _profile({"system_id": registered.id}, user)
+        _current_profiles, profile = _profile(
+            {"system_id": registered.id},
+            user,
+            allow_provisioning=True,
+        )
         connector = get_connector(profile.connector_type)
         discovered = connector.discover(
             profile,
@@ -821,15 +882,37 @@ def _start_discovery(args: Dict[str, Any], user: str) -> Dict[str, Any]:
             ),
         }
 
-    return {"job": start_job(registered.id, runner)}
+    def on_terminal(status: str) -> None:
+        if status in {"failed", "cancelled"} and registered.status == "provisioning":
+            _remove_provisioning_profile(registered)
+
+    return {"job": start_job(registered.id, runner, on_terminal=on_terminal)}
 
 
 def _register_and_start_discovery(args: Dict[str, Any], user: str) -> Dict[str, Any]:
-    saved = _register(args, user)
-    started = _start_discovery({
-        "system_id": saved["system"]["id"],
-        "openapi_path": str(args.get("openapi_path") or "").strip(),
-    }, user)
+    profile, operation, secret, existing_credentials, existing, identity_changed = (
+        _prepare_registration(args, user)
+    )
+    if existing is None:
+        profile = replace(profile, status="provisioning")
+    saved = _commit_registration(
+        user,
+        profile,
+        operation,
+        secret,
+        existing_credentials,
+        existing,
+        identity_changed,
+    )
+    try:
+        started = _start_discovery({
+            "system_id": saved["system"]["id"],
+            "openapi_path": str(args.get("openapi_path") or "").strip(),
+        }, user)
+    except Exception:
+        if profile.status == "provisioning":
+            _remove_provisioning_profile(profile)
+        raise
     return {**saved, **started}
 
 
@@ -1208,7 +1291,11 @@ def _workflow_default_days(steps: tuple[WorkflowStep, ...]) -> int:
 def _validate_workflow_steps(raw_steps: Any, user: str) -> tuple[WorkflowStep, ...]:
     if not isinstance(raw_steps, list) or not raw_steps:
         raise ValueError("a completed business query is required")
-    profiles = _shared_profiles()
+    profiles = {
+        system_id: profile
+        for system_id, profile in _shared_profiles().items()
+        if profile.status == "active"
+    }
     steps = []
     for raw in raw_steps[:20]:
         step = WorkflowStep.from_dict(raw)
@@ -1403,7 +1490,11 @@ def _run_workflow(args: Dict[str, Any], user: str) -> Dict[str, Any]:
     if workflow is None:
         raise ValueError("business workflow not found")
     inputs = _validate_workflow_inputs(workflow, args.get("workflow_inputs"))
-    profiles = _shared_profiles()
+    profiles = {
+        system_id: profile
+        for system_id, profile in _shared_profiles().items()
+        if profile.status == "active"
+    }
     rows: list[Dict[str, Any]] = []
     step_results = []
     failures = []
@@ -1518,6 +1609,7 @@ def _handle(args: Dict[str, Any], *, admin_authorized: bool = False, **_kwargs) 
         elif action == "register_and_start_discovery":
             result = _register_and_start_discovery(args, user)
         elif action == "list_systems":
+            _reconcile_provisioning_profiles()
             result = {"systems": [_public_profile(item) for item in _shared_profiles().values()]}
         elif action == "delete_system":
             result = _delete(args, user)

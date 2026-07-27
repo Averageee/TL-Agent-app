@@ -3,6 +3,7 @@ import importlib.util
 import json
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -137,6 +138,17 @@ def _call(plugin, **args):
 
 def _model_call(plugin, **args):
     return json.loads(plugin._handle(args))
+
+
+def _wait_for_discovery_job(plugin, job_id: str):
+    jobs = sys.modules[f"{plugin.__name__}.jobs"]
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        job = jobs.get_job(job_id)
+        if job["status"] in {"completed", "partial", "failed", "cancelled"}:
+            return job
+        time.sleep(0.02)
+    raise AssertionError("business discovery job did not finish")
 
 
 def test_browser_navigation_timeout_is_separate_from_api_timeout():
@@ -498,7 +510,8 @@ def test_legacy_shared_profile_migrates_when_saved(tmp_path, monkeypatch):
 
     migrated = json.loads((tmp_path / "business_systems.json").read_text(encoding="utf-8"))
     stored = migrated["$shared"]["legacy-system"]
-    assert stored["schema_version"] == 2
+    assert stored["schema_version"] == 3
+    assert stored["status"] == "active"
     assert stored["connector_type"] == "rest_json"
     assert stored["credential"]["provider"] != "custom:web-business-other-user"
     assert stored["operation_catalog"]["operations"][0]["id"] == "legacyList"
@@ -554,6 +567,141 @@ def test_atomic_registration_failure_does_not_persist_profile_or_credentials(tmp
     assert listed == {"success": True, "systems": []}
     assert credential_writes == []
     assert not (tmp_path / "business_systems.json").exists()
+
+
+def test_initial_async_registration_activates_only_after_discovery_succeeds(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    plugin = _load_plugin()
+    models = sys.modules[f"{plugin.__name__}.models"]
+    connector = plugin.get_connector("rest_json")
+    discovery_started = threading.Event()
+    finish_discovery = threading.Event()
+    operation = models.OperationDefinition(
+        id="listRecords",
+        method="GET",
+        path="/records",
+        summary="List records",
+        source="playwright-network",
+    )
+
+    def discover(*_args, **_kwargs):
+        discovery_started.set()
+        assert finish_discovery.wait(timeout=2)
+        return models.DiscoveryResult(
+            source="playwright-network",
+            catalog=models.OperationCatalog(
+                operations=[operation],
+                source="playwright-network",
+            ),
+        )
+
+    monkeypatch.setattr(connector, "discover", discover)
+    monkeypatch.setattr(
+        connector,
+        "call",
+        lambda *_args, **_kwargs: models.ConnectorCallResult(
+            data=[{"id": 1}],
+            count=1,
+            rows_path="",
+            fields=("id",),
+        ),
+    )
+    tokens = set_session_vars(user_id="u1001")
+    try:
+        started = _call(
+            plugin,
+            action="register_and_start_discovery",
+            system_id="async-success",
+            name="Async Success",
+            base_url="https://system.internal",
+            auth_type="none",
+        )
+        assert discovery_started.wait(timeout=1)
+        listed = _call(plugin, action="list_systems")
+        assert listed["systems"][0]["status"] == "provisioning"
+        unavailable = _model_call(
+            plugin,
+            action="list_operations",
+            system_id="async-success",
+        )
+        assert unavailable == {"success": False, "error": "business system is not active"}
+
+        finish_discovery.set()
+        completed = _wait_for_discovery_job(plugin, started["job"]["id"])
+        listed = _call(plugin, action="list_systems")
+    finally:
+        finish_discovery.set()
+        clear_session_vars(tokens)
+
+    assert completed["status"] == "completed"
+    assert listed["systems"][0]["status"] == "active"
+    assert [item["id"] for item in listed["systems"][0]["operations"]] == ["listRecords"]
+
+
+def test_initial_async_registration_failure_removes_profile_and_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    plugin = _load_plugin()
+    credential_events = []
+
+    def fail_discovery(*_args, **_kwargs):
+        raise plugin.ConnectorError("discovery failed")
+
+    monkeypatch.setattr(plugin.get_connector("rest_json"), "discover", fail_discovery)
+    monkeypatch.setattr(plugin, "_write_credentials", lambda *_args: credential_events.append("write"))
+    monkeypatch.setattr(plugin, "_delete_credentials", lambda *_args: credential_events.append("delete"))
+    tokens = set_session_vars(user_id="u1001")
+    try:
+        started = _call(
+            plugin,
+            action="register_and_start_discovery",
+            system_id="async-failure",
+            name="Async Failure",
+            base_url="https://system.internal",
+            auth_type="bearer",
+            token="temporary-secret",
+        )
+        failed = _wait_for_discovery_job(plugin, started["job"]["id"])
+        listed = _call(plugin, action="list_systems")
+    finally:
+        clear_session_vars(tokens)
+
+    assert failed["status"] == "failed"
+    assert listed == {"success": True, "systems": []}
+    assert credential_events == ["write", "delete"]
+
+
+def test_existing_system_survives_async_rediscovery_failure(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    plugin = _load_plugin()
+    tokens = set_session_vars(user_id="u1001")
+    try:
+        registered = _call(
+            plugin,
+            action="register_system",
+            system_id="existing-system",
+            name="Existing System",
+            base_url="https://system.internal",
+            auth_type="none",
+        )
+        monkeypatch.setattr(
+            plugin.get_connector("rest_json"),
+            "discover",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(plugin.ConnectorError("discovery failed")),
+        )
+        started = _call(
+            plugin,
+            action="start_discovery",
+            system_id="existing-system",
+        )
+        failed = _wait_for_discovery_job(plugin, started["job"]["id"])
+        listed = _call(plugin, action="list_systems")
+    finally:
+        clear_session_vars(tokens)
+
+    assert registered["system"]["status"] == "active"
+    assert failed["status"] == "failed"
+    assert [item["id"] for item in listed["systems"]] == ["existing-system"]
+    assert listed["systems"][0]["status"] == "active"
 
 
 def test_rest_connector_paginates_registered_read_operation():

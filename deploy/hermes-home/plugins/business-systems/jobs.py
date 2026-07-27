@@ -146,6 +146,7 @@ def _recover_interrupted_jobs() -> None:
 def start_job(
     system_id: str,
     runner: Callable[[Callable[..., None], Callable[[], bool]], Dict[str, Any]],
+    on_terminal: Callable[[str], None] | None = None,
 ) -> Dict[str, Any]:
     """Start one bounded worker thread and return its persisted public state."""
     _recover_interrupted_jobs()
@@ -186,6 +187,7 @@ def start_job(
 
     def run() -> None:
         acquired = False
+        terminal_status = "failed"
         try:
             _RUN_SLOT.acquire()
             acquired = True
@@ -213,6 +215,7 @@ def start_job(
                 report=result.get("report") or {},
             )
         except DiscoveryCancelled:
+            terminal_status = "cancelled"
             _update_job(
                 job_id,
                 status="cancelled",
@@ -221,6 +224,7 @@ def start_job(
                 error="",
             )
         except Exception as exc:
+            terminal_status = "failed"
             logger.warning(
                 "Business discovery job failed system=%s job=%s",
                 system_id,
@@ -235,6 +239,16 @@ def start_job(
                 error=str(exc)[:1000],
             )
         finally:
+            if on_terminal is not None:
+                try:
+                    on_terminal(terminal_status)
+                except Exception:
+                    logger.error(
+                        "Business discovery terminal callback failed system=%s job=%s",
+                        system_id,
+                        job_id,
+                        exc_info=True,
+                    )
             _CANCEL_EVENTS.pop(job_id, None)
             if acquired:
                 _RUN_SLOT.release()
