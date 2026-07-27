@@ -1274,3 +1274,18 @@ WorkBuddy 式「专家」= **配置模板**（非常驻 Agent，运行时按配�
 - 系统目录和任务记录备份位于 `/usr/local/lib/agent-deploy/backups/business-discovery-spa-20260724-155123`；未修改凭据、nginx、systemd 或运行配置，未使用 Graphify。
 - 首次重启后的真实验收暴露跨 Origin 和 pending 误判，完成修复后需要第二次重启；nginx 不 reload。
 - 详见 `docs/releases/2026-07-24-业务系统发现器模块化与SPA登录-v1.zh-CN.md`。
+# 2026-07-27 复杂业务系统自动发现完整性优化
+
+- 自动发现新增脱敏候选台账、固定拒绝原因、权限菜单路由和模块覆盖报告，修复 Element UI 子菜单类名遗漏并在动作结束后清除请求标签。
+- 动态脚本扫描支持大 chunk、source map、动态加载资源和带应用前缀 API；脚本结果只作为待验证线索。
+- 响应模型区分列表、记录、指标、序列、树和选项；查询型 POST 使用动作、路径、编码、参数和响应结构联合判定，危险动作保持零触发。
+- 后台业务系统列表新增发现报告展开区，展示候选/验证/拒绝统计、模块覆盖和拒绝原因摘要。
+- 四轮隔离专项验收均已通过；生产编译通过，相关测试累计 `29 passed`，纠偏后的真实 Chrome 专项测试另为 `3 passed`。
+- 本次任务唯一一次前端构建通过（619 个模块），资源为 `index-CSPKn43C.js`、`index-CjJcFn2Y.css` 和 `answerChartRuntime-CvBwvmlO.js`。
+- 真实“净水厂生产管理系统”最终发现完成：41 个唯一页面/路由、56 个菜单动作、60 个安全动作、180 个捕获请求；25 个候选全部通过验证，操作由 7 个扩展到 25 个，写请求陷阱集成验收仍为 0。
+- 前后端源码、运行时插件和前端资源均已部署；nginx 未修改或 reload，gateway 因真实验收纠偏执行了必要重启。
+- 非 Git 数据恢复点为 `/usr/local/lib/agent-deploy/backups/business-discovery-v2-20260727-121643`、`/usr/local/lib/agent-deploy/backups/business-discovery-v2-retry-20260727-122452` 和 `/usr/local/lib/agent-deploy/backups/business-discovery-v2-final-20260727-123657`。
+- 最终 gateway/nginx 均为 active，首页和 `/health` 为 200，未登录 `/api/auth/me` 为 401；新 JS/CSS 为 200 且 MIME 正确，gateway PID `647128`，重启后无 error 级日志，浏览器刷新入口后加载新哈希且控制台为空。
+- 详见前后端 `docs/releases/2026-07-27-复杂业务系统自动发现完整性优化-v1.zh-CN.md` 与 `docs/releases/2026-07-27-业务系统发现报告-v1.zh-CN.md`。
+
+---

@@ -13,8 +13,8 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import httpx
 
-from .discovery import discover_with_browser, find_row_list, response_fields, semantic_tags
-from .discovery_common import allowed_origins, url_origin
+from .discovery import discover_with_browser, response_fields, semantic_tags
+from .discovery_common import allowed_origins, infer_response_shape, url_origin
 from .jobs import DiscoveryCancelled
 from .models import (
     ConnectorCallResult,
@@ -508,11 +508,14 @@ class RestJsonConnector(BusinessConnector):
             request_encoding=operation.request_encoding,
         )
         inferred_rows_path = operation.rows_path
+        inferred_shape = operation.response_shape
         selected = _dig(loaded, inferred_rows_path) if inferred_rows_path else loaded
-        if not inferred_rows_path:
-            inferred_rows_path, inferred_rows = find_row_list(loaded)
-            if inferred_rows is not None:
-                selected = inferred_rows
+        if selected is None or not inferred_rows_path:
+            shape, discovered_path, discovered_value, _fields = infer_response_shape(loaded)
+            if discovered_value is not None:
+                selected = discovered_value
+                inferred_rows_path = discovered_path
+                inferred_shape = shape
         page_parameter = next((
             parameter.name for parameter in operation.parameters
             if parameter.location in {"query", "body"}
@@ -546,7 +549,7 @@ class RestJsonConnector(BusinessConnector):
                     body=next_body,
                     request_encoding=operation.request_encoding,
                 )
-                next_rows = _dig(next_loaded, inferred_rows_path) if inferred_rows_path else None
+                next_rows = _dig(next_loaded, inferred_rows_path) if inferred_rows_path else next_loaded
                 if not isinstance(next_rows, list) or not next_rows:
                     break
                 before = len(combined)
@@ -559,12 +562,20 @@ class RestJsonConnector(BusinessConnector):
         if isinstance(selected, list) and len(selected) > _MAX_RESULT_ROWS:
             selected = selected[:_MAX_RESULT_ROWS]
             truncated = True
+        fields = (
+            response_fields(selected)
+            if isinstance(selected, list)
+            else tuple(str(key)[:128] for key in list(selected)[:100])
+            if isinstance(selected, dict)
+            else ()
+        )
         return ConnectorCallResult(
             data=selected,
             count=len(selected) if isinstance(selected, list) else None,
             truncated=truncated,
             rows_path=inferred_rows_path,
-            fields=response_fields(selected if isinstance(selected, list) else []),
+            response_shape=inferred_shape,
+            fields=fields,
         )
 
 

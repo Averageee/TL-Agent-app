@@ -739,7 +739,13 @@ def _discover(args: Dict[str, Any], user: str) -> Dict[str, Any]:
     profiles[profile.id] = profile
     _save_shared_profiles(profiles)
     operations = [item.to_dict() for item in result.catalog.operations]
-    return {"system_id": profile.id, "source": result.source, "count": len(operations), "operations": operations}
+    return {
+        "system_id": profile.id,
+        "source": result.source,
+        "count": len(operations),
+        "operations": operations,
+        "report": dict(result.report or {}),
+    }
 
 
 def _commit_discovery_result(
@@ -789,6 +795,15 @@ def _validate_discovery_result(
     credentials = _read_credentials(validation_profile)
     validated: list[OperationDefinition] = []
     rejected = 0
+    candidate_ledger = [
+        dict(item) for item in (result.report or {}).get("candidate_ledger", [])
+        if isinstance(item, dict)
+    ]
+    candidates_by_operation = {
+        str(item.get("operation_id") or ""): item
+        for item in candidate_ledger
+        if item.get("operation_id")
+    }
     total = max(1, len(result.catalog.operations))
     for index, operation in enumerate(result.catalog.operations):
         if cancelled():
@@ -815,20 +830,46 @@ def _validate_discovery_result(
             )
             if called.data is None:
                 raise ConnectorError("operation returned no readable data")
-        except (ConnectorError, TypeError, ValueError):
+        except (ConnectorError, TypeError, ValueError) as exc:
             rejected += 1
+            candidate = candidates_by_operation.get(operation.id)
+            if candidate is not None:
+                message = str(exc).lower()
+                if "401" in message or "403" in message or "auth" in message or "login" in message:
+                    reason = "authentication_failed"
+                elif "timeout" in message:
+                    reason = "validation_timeout"
+                elif "required" in message or "parameter" in message:
+                    reason = "missing_required_parameter"
+                elif "no readable data" in message or "returned no" in message:
+                    reason = "empty_response"
+                elif "http" in message:
+                    reason = "validation_http_error"
+                else:
+                    reason = "validation_failed"
+                candidate.update({"status": "rejected", "reason": reason})
             continue
-        validated.append(replace(
+        validated_operation = replace(
             operation,
             rows_path=called.rows_path or operation.rows_path,
+            response_shape=called.response_shape or operation.response_shape,
             response_fields=tuple(called.fields) or operation.response_fields,
             confidence=max(0.97, operation.confidence),
             evidence=tuple(dict.fromkeys(operation.evidence + ("受控只读请求验证通过",))),
-        ))
+        )
+        validated.append(validated_operation)
+        candidate = candidates_by_operation.get(operation.id)
+        if candidate is not None:
+            candidate.update({"status": "validated", "reason": "validated_read_only"})
     report = dict(result.report or {})
     report.update({
+        "candidate_operations": len(result.catalog.operations),
         "validated_operations": len(validated),
         "rejected_operations": rejected,
+        "rejected_candidates": sum(
+            item.get("status") == "rejected" for item in candidate_ledger
+        ),
+        "candidate_ledger": candidate_ledger,
     })
     return validated, report
 
@@ -954,13 +995,15 @@ def _call(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         operation,
         params,
     )
-    if result.rows_path and (
+    if (
         result.rows_path != operation.rows_path
+        or result.response_shape != operation.response_shape
         or tuple(result.fields) != tuple(operation.response_fields)
     ):
         operation = replace(
             operation,
             rows_path=result.rows_path,
+            response_shape=result.response_shape,
             response_fields=tuple(result.fields),
             tags=semantic_tags(
                 operation.summary,
@@ -976,6 +1019,7 @@ def _call(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         "count": result.count,
         "truncated": result.truncated,
         "rows_path": result.rows_path,
+        "response_shape": result.response_shape,
         "fields": list(result.fields),
         "data": result.data,
         "workflow_step": _workflow_step_candidate(profile, operation, query, params),
@@ -1007,6 +1051,7 @@ def _test_connection(args: Dict[str, Any], user: str) -> Dict[str, Any]:
         "reachable": True,
         "count": result.count,
         "rows_path": result.rows_path,
+        "response_shape": result.response_shape,
         "fields": list(result.fields),
     }
 

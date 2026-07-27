@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any, Dict
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from .discovery_common import (
     SECRET_NAME,
@@ -21,7 +21,9 @@ from .models import SystemProfile
 
 MAX_CAPTURES = 300
 MAX_RESPONSE_BYTES = 2_000_000
-MAX_SCRIPT_BYTES = 1_000_000
+MAX_SCRIPT_BYTES = 20_000_000
+MAX_SCRIPT_TOTAL_BYTES = 40_000_000
+MAX_SCRIPT_FILES = 40
 _NETWORK_RESOURCE_TYPES = {"document", "xhr", "fetch"}
 _LOGIN_USERNAME_FIELD = re.compile(
     r"user(?:name)?|account|login(?:name)?|employee|phone|mobile|用户|账号",
@@ -208,21 +210,77 @@ class NetworkRecorder:
         return set(self.trusted_api_origins)
 
 
-def script_candidates(context: Any, script_urls: set[str], origin: str) -> set[str]:
+_SCRIPT_API_PATTERN = re.compile(
+    r"[\"']((?:https?://[^\"'\\\s]+)?/"
+    r"(?:[A-Za-z0-9._~!$&()*+,;=:@%-]+/){0,8}"
+    r"(?:api|admin-api|v\d+|graphql|lab-api)"
+    r"(?:/[^\"'\\\s]{1,240})?)[\"']",
+    re.IGNORECASE,
+)
+_SOURCE_MAP_PATTERN = re.compile(r"sourceMappingURL=([^\s*]+)")
+
+
+def _asset_body(context: Any, url: str, remaining: int) -> bytes | None:
+    if remaining <= 0:
+        return None
+    response = context.request.get(url, timeout=8000)
+    if not response.ok:
+        return None
+    headers = {str(key).lower(): str(value) for key, value in response.headers.items()}
+    try:
+        content_length = int(headers.get("content-length") or 0)
+    except (TypeError, ValueError):
+        content_length = 0
+    limit = min(MAX_SCRIPT_BYTES, remaining)
+    if content_length > limit:
+        return None
+    body = response.body()
+    return body if len(body) <= limit else None
+
+
+def _paths_from_script(text: str, origin: str) -> set[str]:
     candidates: set[str] = set()
-    pattern = re.compile(r"[\"'](/(?:api|v\d+|graphql|lab-api)/[^\"'\\\s]{1,240})[\"']")
-    for url in list(script_urls)[:20]:
-        if not same_origin(origin, url):
+    for match in _SCRIPT_API_PATTERN.finditer(text):
+        value = match.group(1)
+        if value.startswith(("http://", "https://")):
+            if not same_origin(origin, value):
+                continue
+            parsed = urlsplit(value)
+            value = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        candidates.add(value[:500])
+    return candidates
+
+
+def script_candidates(context: Any, script_urls: set[str], origin: str) -> set[str]:
+    """Collect same-origin API path hints under per-file and total byte budgets."""
+    candidates: set[str] = set()
+    consumed = 0
+    for url in sorted(script_urls)[:MAX_SCRIPT_FILES]:
+        if not same_origin(origin, url) or consumed >= MAX_SCRIPT_TOTAL_BYTES:
             continue
         try:
-            response = context.request.get(url, timeout=5000)
-            if not response.ok:
+            body = _asset_body(context, url, MAX_SCRIPT_TOTAL_BYTES - consumed)
+            if body is None:
                 continue
-            body = response.body()
-            if len(body) > MAX_SCRIPT_BYTES:
-                continue
+            consumed += len(body)
             text = body.decode("utf-8", errors="ignore")
-            candidates.update(match.group(1) for match in pattern.finditer(text))
+            source_map = _SOURCE_MAP_PATTERN.search(text[-4096:])
+            map_texts: list[str] = []
+            if source_map and not source_map.group(1).startswith("data:"):
+                map_url = urljoin(url, source_map.group(1).strip())
+                if same_origin(origin, map_url) and consumed < MAX_SCRIPT_TOTAL_BYTES:
+                    map_body = _asset_body(context, map_url, MAX_SCRIPT_TOTAL_BYTES - consumed)
+                    if map_body is not None:
+                        consumed += len(map_body)
+                        loaded = json.loads(map_body.decode("utf-8", errors="ignore"))
+                        if isinstance(loaded, dict):
+                            map_texts = [
+                                item for item in (loaded.get("sourcesContent") or [])
+                                if isinstance(item, str)
+                            ][:100]
+            evidence = map_texts or [text]
+            for source in evidence:
+                candidates.update(_paths_from_script(source, origin))
         except Exception:
             continue
-    return candidates
+    return set(list(sorted(candidates))[:300])

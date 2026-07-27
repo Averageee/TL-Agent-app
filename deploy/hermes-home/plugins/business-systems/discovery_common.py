@@ -10,12 +10,14 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 SAFE_TEXT = re.compile(
     r"(query|search|list|monitor|history|trend|report|data|dashboard|detail|next|"
+    r"查询|搜索|列表|监测|监控|历史|趋势|报表|数据|看板|详情|下一页|水位|液位|设备|台账|"
     r"查询|搜索|列表|监测|监控|历史|趋势|报表|数据|看板|详情|下一页|水位|液位|设备|台账)",
     re.IGNORECASE,
 )
 UNSAFE_TEXT = re.compile(
     r"(add|create|edit|delete|remove|save|submit|control|dispatch|reset|approve|"
     r"publish|upload|import|enable|disable|logout|sign out|"
+    r"新增|创建|编辑|删除|移除|保存|提交|控制|下发|复位|重置|审批|确认|发布|上传|导入|启用|停用|退出|"
     r"新增|创建|编辑|删除|移除|保存|提交|控制|下发|复位|重置|审批|确认|发布|"
     r"上传|导入|启用|停用|退出)",
     re.IGNORECASE,
@@ -75,6 +77,69 @@ def response_fields(rows: Iterable[Any] | None) -> tuple[str, ...]:
             if name and name not in fields:
                 fields.append(name[:128])
     return tuple(fields[:100])
+
+
+_ENVELOPE_KEYS = ("data", "result", "payload", "body", "content")
+
+
+def infer_response_shape(value: Any) -> tuple[str, str, Any, tuple[str, ...]]:
+    """Identify a bounded readable payload without collapsing every shape into rows."""
+    current = value
+    path = ""
+    for _depth in range(6):
+        if not isinstance(current, dict):
+            break
+        next_key = next((
+            key for key in _ENVELOPE_KEYS
+            if key in current and isinstance(current[key], (dict, list))
+        ), "")
+        if not next_key:
+            break
+        path = f"{path}.{next_key}".strip(".")
+        current = current[next_key]
+
+    if isinstance(current, list):
+        fields = response_fields(current)
+        path_text = path.lower()
+        if any(isinstance(item, dict) and isinstance(item.get("children"), list) for item in current[:20]):
+            shape = "tree"
+        elif any(word in path_text for word in ("option", "dict", "enum")):
+            shape = "options"
+        elif any(word in path_text for word in ("series", "chart", "trend")):
+            shape = "series"
+        else:
+            shape = "rows"
+        return shape, path, current, fields
+
+    rows_path, rows = find_row_list(current)
+    if rows is not None:
+        full_path = ".".join(filter(None, (path, rows_path)))
+        fields = response_fields(rows)
+        path_text = full_path.lower()
+        if any(isinstance(item, dict) and isinstance(item.get("children"), list) for item in rows[:20]):
+            shape = "tree"
+        elif any(word in path_text for word in ("option", "dict", "enum")):
+            shape = "options"
+        elif any(word in path_text for word in ("series", "chart", "trend")):
+            shape = "series"
+        else:
+            shape = "rows"
+        return shape, full_path, rows, fields
+
+    if isinstance(current, dict) and current:
+        fields = tuple(str(key)[:128] for key in list(current)[:100])
+        numeric = sum(
+            isinstance(item, (int, float)) and not isinstance(item, bool)
+            for item in current.values()
+        )
+        metric_key = any(
+            word in str(key).lower()
+            for key in current
+            for word in ("count", "total", "rate", "ratio", "amount", "value", "metric", "stat")
+        )
+        shape = "metrics" if numeric >= 2 or metric_key else "record"
+        return shape, path, current, fields
+    return "", "", None, ()
 
 
 def semantic_tags(*values: str) -> tuple[str, ...]:
@@ -148,6 +213,8 @@ def request_body(request: Any) -> tuple[str, Dict[str, Any]]:
     content_type = headers.get("content-type", "").lower()
     raw = request.post_data or ""
     loaded: Any = None
+    if "multipart" in content_type:
+        return "multipart", {}
     if "json" in content_type:
         try:
             loaded = request.post_data_json

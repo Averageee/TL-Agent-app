@@ -138,7 +138,7 @@ class _WaterSpaHandler(BaseHTTPRequestHandler):
                 </section>
                 <section id="application" hidden>
                   <aside role="navigation">
-                    <ul role="menu"><li id="monitor-menu" role="menuitem">水系监控</li></ul>
+                    <ul role="menu"><li id="monitor-menu" class="el-submenu__title">水系监控</li></ul>
                     <div id="level-tree" role="treeitem" hidden>水位数据</div>
                   </aside>
                   <main id="enterprise-result"></main>
@@ -156,6 +156,7 @@ class _WaterSpaHandler(BaseHTTPRequestHandler):
                   const body = await response.json();
                   enterpriseToken = body.data?.token || "";
                   if (enterpriseToken) {
+                    await fetch("/api/permission-info");
                     document.querySelector("#login-panel").remove();
                     document.querySelector("#application").hidden = false;
                   }
@@ -174,6 +175,13 @@ class _WaterSpaHandler(BaseHTTPRequestHandler):
                 ),
                 content_type="text/html; charset=utf-8",
             )
+            return
+        if parsed.path == "/api/permission-info":
+            self._send({"data": {"menus": [{
+                "name": "现场监控",
+                "path": "/monitor",
+                "children": [{"menuName": "水位数据", "route": "/monitor/levels"}],
+            }]}})
             return
         if parsed.path == "/api/levels":
             if self.headers.get("Authorization") != f"Bearer {self.token}":
@@ -422,6 +430,9 @@ def test_playwright_confirms_login_and_explores_spa_menu_items(tmp_path, monkeyp
         assert discovered["success"] is True
         assert discovered["source"] == "playwright-network"
         assert discovered["operations"][0]["path"].endswith("/api/enterprise-levels")
+        coverage = discovered["report"]["module_coverage"]
+        assert any(item["source"] == "permission" and item["module"] == "现场监控" for item in coverage)
+        assert any(item["source"] == "dom" and item["module"] == "水系监控" for item in coverage)
 
         stored = plugin._shared_profiles()["enterprise-spa"]
         assert stored.connector_config["login_path"].endswith("/api/enterprise-login")

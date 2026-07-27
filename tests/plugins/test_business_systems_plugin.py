@@ -174,6 +174,205 @@ def test_browser_navigation_timeout_is_separate_from_api_timeout():
     ) == 30_000
 
 
+def test_discovery_candidate_ledger_explains_acceptance_and_rejection():
+    plugin = _load_plugin()
+    inference = sys.modules[f"{plugin.__name__}.discovery_inference"]
+    models = sys.modules[f"{plugin.__name__}.models"]
+    profile = models.SystemProfile(
+        id="ledger-system",
+        name="Ledger System",
+        connector_type="rest_json",
+        base_url="https://system.internal/app",
+        credential=models.CredentialRef(provider="custom:ledger", auth_type="none"),
+    )
+    captures = [
+        {
+            "method": "GET",
+            "url": "https://system.internal/api/records?page=1",
+            "status": 200,
+            "body": {},
+            "response_body": {"data": {"rows": [{"id": 1, "name": "A"}]}},
+            "label": "查询列表",
+            "page_title": "库存管理",
+        },
+        {
+            "method": "POST",
+            "url": "https://system.internal/api/records/search",
+            "status": 200,
+            "body": {"page": 1},
+            "response_body": {"data": {"rows": [{"id": 1}]}},
+            "label": "",
+            "page_title": "库存管理",
+        },
+        {
+            "method": "PUT",
+            "url": "https://system.internal/api/records/12345",
+            "status": 200,
+            "body": {},
+            "response_body": {"success": True},
+            "label": "保存",
+            "page_title": "库存管理",
+        },
+    ]
+
+    operations, ledger = inference.analyze_operations(profile, captures)
+
+    assert [item.id for item in operations] == ["auto-get-api-records"]
+    assert [item["reason"] for item in ledger] == [
+        "awaiting_validation",
+        "post_missing_safe_action",
+        "unsafe_method",
+    ]
+    assert ledger[2]["path"] == "/api/records/{id}"
+    assert all("response_body" not in item for item in ledger)
+
+
+def test_permission_routes_extract_nested_menu_without_response_values():
+    plugin = _load_plugin()
+    navigation = sys.modules[f"{plugin.__name__}.discovery_navigation"]
+    captures = [{
+        "response_body": {
+            "data": {
+                "menus": [{
+                    "name": "现场监控",
+                    "path": "/monitor",
+                    "children": [{
+                        "meta": {"title": "水位数据"},
+                        "route": "levels",
+                        "secret": "must-not-persist",
+                    }],
+                }],
+            },
+        },
+    }]
+
+    routes = navigation.permission_routes(captures, "https://example.com/factory/login")
+
+    assert {item["module"] for item in routes} == {"现场监控", "水位数据"}
+    assert {item["route"] for item in routes} == {
+        "https://example.com/factory/monitor",
+        "https://example.com/factory/monitor/levels",
+    }
+    assert "must-not-persist" not in json.dumps(routes, ensure_ascii=False)
+
+
+def test_script_candidates_support_large_chunks_source_maps_and_prefixed_api_paths():
+    plugin = _load_plugin()
+    capture = sys.modules[f"{plugin.__name__}.discovery_capture"]
+
+    class _Response:
+        ok = True
+
+        def __init__(self, body):
+            self._body = body
+            self.headers = {"content-length": str(len(body))}
+
+        def body(self):
+            return self._body
+
+    source_map = json.dumps({
+        "version": 3,
+        "sourcesContent": ["const endpoint='/factory/admin-api/report/list';"],
+    }).encode("utf-8")
+    responses = {
+        "https://example.com/assets/index.js": _Response(
+            b"x" * 1_100_000 + b"\n//# sourceMappingURL=index.js.map"
+        ),
+        "https://example.com/assets/index.js.map": _Response(source_map),
+        "https://example.com/assets/energy.js": _Response(
+            b"x" * 1_100_000 + b";const u='/factory/admin-api/energy/trend';"
+        ),
+    }
+
+    class _Request:
+        @staticmethod
+        def get(url, timeout):
+            assert timeout == 8000
+            return responses[url]
+
+    class _Context:
+        request = _Request()
+
+    candidates = capture.script_candidates(
+        _Context(),
+        {"https://example.com/assets/index.js", "https://example.com/assets/energy.js"},
+        "https://example.com/factory/login",
+    )
+
+    assert candidates == {
+        "/factory/admin-api/report/list",
+        "/factory/admin-api/energy/trend",
+    }
+
+
+def test_discovery_preserves_record_metrics_series_and_tree_shapes():
+    plugin = _load_plugin()
+    inference = sys.modules[f"{plugin.__name__}.discovery_inference"]
+    models = sys.modules[f"{plugin.__name__}.models"]
+    profile = models.SystemProfile(
+        id="shape-system",
+        name="Shape System",
+        connector_type="rest_json",
+        base_url="https://shape.internal/app",
+        credential=models.CredentialRef(provider="custom:shape", auth_type="none"),
+    )
+    captures = [
+        {"method": "GET", "url": "https://shape.internal/api/detail", "status": 200,
+         "body": {}, "response_body": {"data": {"id": 1, "name": "pump"}}, "label": "查看详情"},
+        {"method": "GET", "url": "https://shape.internal/api/statistics", "status": 200,
+         "body": {}, "response_body": {"data": {"onlineCount": 8, "offlineCount": 2}}, "label": "查询统计"},
+        {"method": "GET", "url": "https://shape.internal/api/trend", "status": 200,
+         "body": {}, "response_body": {"data": {"series": [{"time": "08:00", "value": 3.2}]}}, "label": "查询趋势"},
+        {"method": "GET", "url": "https://shape.internal/api/tree", "status": 200,
+         "body": {}, "response_body": {"data": [{"id": 1, "children": [{"id": 2}]}]}, "label": "查询树"},
+    ]
+
+    operations, _ledger = inference.analyze_operations(profile, captures)
+
+    assert [item.response_shape for item in operations] == ["record", "metrics", "series", "tree"]
+    restored = models.OperationDefinition.from_dict(operations[1].to_dict())
+    assert restored.response_shape == "metrics"
+    assert restored.rows_path == "data"
+
+
+def test_post_discovery_requires_all_read_only_confidence_signals():
+    plugin = _load_plugin()
+    inference = sys.modules[f"{plugin.__name__}.discovery_inference"]
+    models = sys.modules[f"{plugin.__name__}.models"]
+    profile = models.SystemProfile(
+        id="post-system",
+        name="POST System",
+        connector_type="rest_json",
+        base_url="https://post.internal/app",
+        credential=models.CredentialRef(provider="custom:post", auth_type="none"),
+    )
+    captures = [
+        {"method": "POST", "url": "https://post.internal/admin-api/report/page", "status": 200,
+         "request_encoding": "json", "body": {"pageNo": 1, "pageSize": 20, "startTime": "2026-07-01"},
+         "response_body": {"data": {"records": [{"id": 1, "value": 3.2}]}}, "label": "查询报表"},
+        {"method": "POST", "url": "https://post.internal/admin-api/device/save", "status": 200,
+         "request_encoding": "json", "body": {"pageNo": 1},
+         "response_body": {"data": {"records": [{"id": 1}]}}, "label": "查询设备"},
+        {"method": "POST", "url": "https://post.internal/admin-api/device/process", "status": 200,
+         "request_encoding": "json", "body": {"deviceName": "pump"},
+         "response_body": {"data": {"records": [{"id": 1}]}}, "label": "查询设备"},
+        {"method": "POST", "url": "https://post.internal/admin-api/report/page-preview", "status": 200,
+         "request_encoding": "multipart", "body": {},
+         "response_body": {"data": {"records": [{"id": 1}]}}, "label": "查询报表"},
+    ]
+
+    operations, ledger = inference.analyze_operations(profile, captures)
+
+    assert len(operations) == 1
+    assert operations[0].path.endswith("/admin-api/report/page")
+    assert [item["reason"] for item in ledger] == [
+        "awaiting_validation",
+        "unsafe_path",
+        "post_unsafe_parameters",
+        "post_unsupported_encoding",
+    ]
+
+
 def test_login_capture_ignores_auxiliary_post_and_redacts_credentials():
     plugin = _load_plugin()
     capture = sys.modules[f"{plugin.__name__}.discovery_capture"]
@@ -858,6 +1057,7 @@ def test_heterogeneous_system_discovery_query_and_excel(tmp_path, monkeypatch):
             "reachable": True,
             "count": 1,
             "rows_path": "rows",
+            "response_shape": "rows",
             "fields": ["site", "value"],
         }
         assert "data" not in tested

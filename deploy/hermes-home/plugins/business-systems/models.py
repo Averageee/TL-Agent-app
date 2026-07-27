@@ -82,6 +82,7 @@ class OperationDefinition:
     summary: str = ""
     parameters: tuple[OperationParameter, ...] = ()
     rows_path: str = ""
+    response_shape: str = "rows"
     source: str = "manual"
     response_fields: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
@@ -98,6 +99,7 @@ class OperationDefinition:
             "summary": self.summary,
             "parameters": [item.to_dict() for item in self.parameters],
             "rows_path": self.rows_path,
+            "response_shape": self.response_shape,
             "source": self.source,
             "response_fields": list(self.response_fields),
             "tags": list(self.tags),
@@ -132,6 +134,12 @@ class OperationDefinition:
             summary=str(value.get("summary") or operation_id)[:240],
             parameters=tuple(parameters[:40]),
             rows_path=str(value.get("rows_path") or "").strip()[:240],
+            response_shape=(
+                str(value.get("response_shape") or "rows")
+                if str(value.get("response_shape") or "rows")
+                in {"rows", "record", "metrics", "series", "tree", "options"}
+                else "rows"
+            ),
             source=str(value.get("source") or "manual")[:64],
             response_fields=tuple(
                 str(item)[:128] for item in (value.get("response_fields") or [])[:100]
@@ -425,4 +433,5 @@ class ConnectorCallResult:
     count: int | None
     truncated: bool = False
     rows_path: str = ""
+    response_shape: str = "rows"
     fields: tuple[str, ...] = ()

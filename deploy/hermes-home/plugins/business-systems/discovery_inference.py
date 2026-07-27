@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import replace
 from typing import Any, Dict
 from urllib.parse import parse_qsl, urlsplit
 
 from .discovery_common import (
-    SAFE_TEXT,
     SECRET_NAME,
     TOKEN_NAMES,
     UNSAFE_TEXT,
-    find_row_list,
     flatten_scalars,
+    infer_response_shape,
     operation_id,
     operation_path,
     origin_allowed,
-    response_fields,
     safe_scalar,
     semantic_tags,
     value_format,
@@ -31,6 +30,54 @@ _USERNAME_FIELD = re.compile(
 )
 _PASSWORD_FIELD = re.compile(r"password|passwd|pwd|secret|密码", re.IGNORECASE)
 _EPHEMERAL_LOGIN_FIELD = re.compile(r"captcha|verification|verify|otp|验证码", re.IGNORECASE)
+
+
+_NAVIGATION_METADATA_PATH = re.compile(
+    r"(?:^|/)(?:auth|permission|permissions|menu|menus)(?:[-_/]|$)",
+    re.IGNORECASE,
+)
+_POST_READ_TEXT = re.compile(
+    r"query|search|list|page|statistics|stats|report|detail|monitor|trend|dashboard|"
+    r"查询|搜索|列表|分页|统计|报表|详情|监控|趋势|看板",
+    re.IGNORECASE,
+)
+_POST_WRITE_TEXT = re.compile(
+    r"add|create|edit|update|delete|remove|save|submit|control|dispatch|reset|approve|"
+    r"publish|upload|import|enable|disable|新增|创建|编辑|更新|删除|移除|保存|提交|"
+    r"控制|下发|复位|重置|审批|发布|上传|导入|启用|停用",
+    re.IGNORECASE,
+)
+_SAFE_POST_PARAMETER = re.compile(
+    r"(?:page|pageno|pagesize|current|size|limit|offset|keyword|query|search|filter|filters|"
+    r"params|queryparams|sort|order|asc|desc|start|end|from|to|date|time|year|month|day|"
+    r"type|status|category|code|name|id|.*id|.*date|.*time)",
+    re.IGNORECASE,
+)
+
+
+def _classify_read_only_post(
+    capture: Dict[str, Any],
+    parsed_path: str,
+    label: str,
+    response_shape: str,
+    selected: Any,
+) -> str:
+    encoding = str(capture.get("request_encoding") or "")
+    if not label or not _POST_READ_TEXT.search(label):
+        return "post_missing_safe_action"
+    if encoding not in {"json", "form"}:
+        return "post_unsupported_encoding"
+    combined = f"{parsed_path} {label}"
+    if _POST_WRITE_TEXT.search(combined) or UNSAFE_TEXT.search(label):
+        return "post_write_semantics"
+    if not _POST_READ_TEXT.search(combined):
+        return "post_missing_read_semantics"
+    body = capture.get("body") if isinstance(capture.get("body"), dict) else {}
+    if any(not _SAFE_POST_PARAMETER.fullmatch(str(key).replace("_", "")) for key in body):
+        return "post_unsafe_parameters"
+    if not response_shape or selected is None:
+        return "post_mutation_response"
+    return ""
 
 
 def _token_path(value: Any, prefix: str = "", depth: int = 0) -> str:
@@ -117,30 +164,89 @@ def build_operations(
     profile: SystemProfile,
     captures: list[Dict[str, Any]],
 ) -> list[OperationDefinition]:
+    operations, _candidates = analyze_operations(profile, captures)
+    return operations
+
+
+def _diagnostic_path(url: str) -> str:
+    path = urlsplit(url).path or "/"
+    path = re.sub(r"/[0-9]{2,}(?=/|$)", "/{id}", path)
+    path = re.sub(
+        r"/[0-9a-f]{8}-[0-9a-f-]{27,}(?=/|$)",
+        "/{id}",
+        path,
+        flags=re.IGNORECASE,
+    )
+    return path[:500]
+
+
+def _candidate_record(capture: Dict[str, Any], index: int) -> Dict[str, Any]:
+    method = str(capture.get("method") or "GET").upper()
+    path = _diagnostic_path(str(capture.get("url") or ""))
+    digest = hashlib.sha256(f"{method}:{path}:{index}".encode("utf-8")).hexdigest()[:16]
+    return {
+        "candidate_id": f"candidate-{digest}",
+        "source": "network",
+        "method": method[:12],
+        "path": path,
+        "page": str(capture.get("page_title") or "")[:160],
+        "action": str(capture.get("label") or "")[:120],
+        "status": "rejected",
+        "reason": "unclassified",
+        "operation_id": "",
+    }
+
+
+def analyze_operations(
+    profile: SystemProfile,
+    captures: list[Dict[str, Any]],
+) -> tuple[list[OperationDefinition], list[Dict[str, Any]]]:
     operations: list[OperationDefinition] = []
+    candidates: list[Dict[str, Any]] = []
     capture_values: list[tuple[str, Dict[str, set[str]]]] = []
     seen: set[tuple[str, str]] = set()
-    for capture in captures:
+    for index, capture in enumerate(captures[:300]):
+        candidate = _candidate_record(capture, index)
+        candidates.append(candidate)
         method = str(capture.get("method") or "GET").upper()
         parsed = urlsplit(str(capture.get("url") or ""))
         if not origin_allowed(profile, str(capture.get("url") or "")):
+            candidate["reason"] = "untrusted_origin"
             continue
         if method not in {"GET", "POST"} or not 200 <= int(capture.get("status") or 0) < 300:
+            candidate["reason"] = "unsafe_method" if method not in {"GET", "POST"} else "http_not_success"
             continue
         label = str(capture.get("label") or "").strip()
         body_values = capture.get("body") if isinstance(capture.get("body"), dict) else {}
         if label == "login" or any(SECRET_NAME.search(str(key)) for key in body_values):
+            candidate["reason"] = "credential_request"
             continue
-        if method == "POST" and (not SAFE_TEXT.search(label) or UNSAFE_TEXT.search(label)):
+        if _NAVIGATION_METADATA_PATH.search(parsed.path):
+            candidate["reason"] = "navigation_metadata"
+            continue
+        if _POST_WRITE_TEXT.search(parsed.path):
+            candidate["reason"] = "unsafe_path"
             continue
         response_body = capture.get("response_body")
-        rows_path, rows = find_row_list(response_body)
-        fields = response_fields(rows)
-        if not rows_path or not fields:
+        response_shape, rows_path, selected, fields = infer_response_shape(response_body)
+        if method == "POST":
+            post_rejection = _classify_read_only_post(
+                capture,
+                parsed.path,
+                label,
+                response_shape,
+                selected,
+            )
+            if post_rejection:
+                candidate["reason"] = post_rejection
+                continue
+        if not response_shape or selected is None or not fields:
+            candidate["reason"] = "unsupported_response_shape"
             continue
         path = operation_path(profile, str(capture.get("url") or ""))
         key = (method, path)
         if key in seen:
+            candidate["reason"] = "duplicate_operation"
             continue
         seen.add(key)
         parameters: list[OperationParameter] = []
@@ -169,6 +275,7 @@ def build_operations(
             summary=summary[:240],
             parameters=tuple(parameters[:40]),
             rows_path=rows_path,
+            response_shape=response_shape,
             source="playwright-network",
             response_fields=fields,
             tags=semantic_tags(summary, path, " ".join(fields)),
@@ -181,6 +288,11 @@ def build_operations(
             ))),
         )
         operations.append(operation)
+        candidate.update({
+            "status": "candidate",
+            "reason": "awaiting_validation",
+            "operation_id": operation.id,
+        })
         values: Dict[str, set[str]] = {}
         flatten_scalars(response_body, values)
         capture_values.append((operation.id, values))
@@ -200,4 +312,4 @@ def build_operations(
                     dependencies.append(producer_id)
                     break
         resolved.append(replace(operation, dependencies=tuple(dict.fromkeys(dependencies))))
-    return resolved
+    return resolved, candidates

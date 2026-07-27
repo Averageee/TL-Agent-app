@@ -78,6 +78,60 @@ def _sanitize_metrics(value: Any) -> Dict[str, int]:
     return result
 
 
+def _sanitize_report(value: Any) -> Dict[str, Any]:
+    report = value if isinstance(value, dict) else {}
+    result: Dict[str, Any] = {
+        key: max(0, int(report.get(key) or 0))
+        for key in (
+            "visited_pages", "captured_requests", "script_candidates",
+            "candidate_operations",
+            "candidate_count", "rejected_candidates",
+            "skipped_unsafe_actions", "validated_operations", "rejected_operations",
+            "login_confirmed", "login_requests", "menu_actions", "safe_actions",
+            "cross_origin_api_candidates", "trusted_api_origins",
+            "mislabeled_json_responses", "rejected_content_types",
+        )
+    }
+    ledger = []
+    raw_ledger = [item for item in (report.get("candidate_ledger") or []) if isinstance(item, dict)]
+    selected_ledger = [item for item in raw_ledger if item.get("source") != "script"][:160]
+    selected_ledger.extend(item for item in raw_ledger if item.get("source") == "script")
+    for raw in selected_ledger[:200]:
+        if not isinstance(raw, dict):
+            continue
+        ledger.append({
+            key: str(raw.get(key) or "")[:limit]
+            for key, limit in {
+                "candidate_id": 40,
+                "source": 24,
+                "method": 12,
+                "path": 500,
+                "page": 160,
+                "action": 120,
+                "status": 24,
+                "reason": 64,
+                "operation_id": 96,
+            }.items()
+        })
+    result["candidate_ledger"] = ledger
+    coverage = []
+    for raw in (report.get("module_coverage") or [])[:200]:
+        if not isinstance(raw, dict):
+            continue
+        coverage.append({
+            key: str(raw.get(key) or "")[:limit]
+            for key, limit in {
+                "module": 160,
+                "route": 500,
+                "source": 24,
+                "status": 24,
+                "reason": 64,
+            }.items()
+        })
+    result["module_coverage"] = coverage
+    return result
+
+
 def _update_job(job_id: str, **changes: Any) -> Dict[str, Any]:
     with _LOCK:
         jobs = _read_store()
@@ -97,22 +151,7 @@ def _update_job(job_id: str, **changes: Any) -> Dict[str, Any]:
         if "operation_count" in changes:
             job["operation_count"] = max(0, int(changes["operation_count"] or 0))
         if "report" in changes and isinstance(changes["report"], dict):
-            report = changes["report"]
-            job["report"] = {
-                "visited_pages": max(0, int(report.get("visited_pages") or 0)),
-                "captured_requests": max(0, int(report.get("captured_requests") or 0)),
-                "script_candidates": max(0, int(report.get("script_candidates") or 0)),
-                "skipped_unsafe_actions": max(0, int(report.get("skipped_unsafe_actions") or 0)),
-                "validated_operations": max(0, int(report.get("validated_operations") or 0)),
-                "rejected_operations": max(0, int(report.get("rejected_operations") or 0)),
-                "login_confirmed": max(0, int(report.get("login_confirmed") or 0)),
-                "login_requests": max(0, int(report.get("login_requests") or 0)),
-                "menu_actions": max(0, int(report.get("menu_actions") or 0)),
-                "cross_origin_api_candidates": max(0, int(report.get("cross_origin_api_candidates") or 0)),
-                "trusted_api_origins": max(0, int(report.get("trusted_api_origins") or 0)),
-                "mislabeled_json_responses": max(0, int(report.get("mislabeled_json_responses") or 0)),
-                "rejected_content_types": max(0, int(report.get("rejected_content_types") or 0)),
-            }
+            job["report"] = _sanitize_report(changes["report"])
         job["updated_at"] = _now()
         if job.get("status") in _TERMINAL:
             job["finished_at"] = job["updated_at"]

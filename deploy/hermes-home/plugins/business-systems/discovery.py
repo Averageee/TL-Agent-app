@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 from dataclasses import replace
 from typing import Any, Callable, Dict
@@ -9,13 +10,14 @@ from typing import Any, Callable, Dict
 from .discovery_auth import login
 from .discovery_capture import NetworkRecorder, script_candidates
 from .discovery_common import (
+    browser_app_ready_timeout_ms,
     browser_navigation_timeout_ms,
     find_row_list,
     response_fields,
     same_origin,
     semantic_tags,
 )
-from .discovery_inference import build_operations, login_configuration
+from .discovery_inference import analyze_operations, build_operations, login_configuration
 from .discovery_navigation import explore_pages
 from .models import DiscoveryResult, OperationCatalog, SystemProfile
 
@@ -128,6 +130,25 @@ def discover_with_browser(
             if not same_origin(profile.base_url, page.url):
                 raise RuntimeError("system redirected to a cross-origin login page")
             current["label"] = ""
+            try:
+                page.wait_for_function(
+                    """() => {
+                      const visible = node => {
+                        const style = getComputedStyle(node);
+                        const box = node.getBoundingClientRect();
+                        return style.visibility !== 'hidden' && style.display !== 'none' && box.width > 0 && box.height > 0;
+                      };
+                      if (Array.from(document.querySelectorAll('input[type="password"]')).some(visible)) return false;
+                      const selectors = [
+                        'nav', 'aside', '[role="menu"]', '[role="menubar"]',
+                        '.el-menu', '[class*="v-menu"]'
+                      ];
+                      return selectors.some(selector => Array.from(document.querySelectorAll(selector)).some(visible));
+                    }""",
+                    timeout=browser_app_ready_timeout_ms(profile),
+                )
+            except PlaywrightTimeoutError:
+                pass
 
             navigation = explore_pages(
                 page,
@@ -138,12 +159,19 @@ def discover_with_browser(
                 script_urls,
                 update,
             )
+            visited_pages = max(
+                len(navigation.visited),
+                len({
+                    item.get("route") for item in navigation.module_coverage
+                    if item.get("status") == "visited" and item.get("route")
+                }),
+            )
             update(
                 phase="analyzing_assets",
                 progress=76,
                 message="正在分析接口证据与前端资源",
                 metrics={
-                    "visited_pages": len(navigation.visited),
+                    "visited_pages": visited_pages,
                     "captured_requests": len(recorder.captures),
                     "safe_actions": navigation.action_count,
                     "menu_actions": navigation.menu_actions,
@@ -154,7 +182,20 @@ def discover_with_browser(
             context.close()
             browser.close()
 
-    operations = build_operations(discovery_profile, recorder.captures)
+    operations, candidate_ledger = analyze_operations(discovery_profile, recorder.captures)
+    for path in sorted(asset_candidates)[:300]:
+        digest = hashlib.sha256(path.encode("utf-8")).hexdigest()[:16]
+        candidate_ledger.append({
+            "candidate_id": f"script-{digest}",
+            "source": "script",
+            "method": "",
+            "path": path[:500],
+            "page": "",
+            "action": "",
+            "status": "rejected",
+            "reason": "script_only_unverified",
+            "operation_id": "",
+        })
     if not operations:
         shapes = []
         for capture in recorder.captures[:10]:
@@ -166,7 +207,7 @@ def discover_with_browser(
             )
         raise RuntimeError(
             "no verified read-only JSON operations were observed "
-            f"(visited_pages={len(navigation.visited)}, safe_actions={navigation.action_count}, "
+            f"(visited_pages={visited_pages}, safe_actions={navigation.action_count}, "
             f"captured_requests={len(recorder.captures)}, skipped_unsafe={navigation.skipped_unsafe}, "
             f"menu_actions={navigation.menu_actions}, page_errors={recorder.page_error_count}, "
             f"cross_origin_api_candidates={len(recorder.cross_origin_api_origins)}, "
@@ -175,17 +216,21 @@ def discover_with_browser(
         )
     connector_config = login_configuration(discovery_profile, login_info, recorder.captures)
     report = {
-        "visited_pages": len(navigation.visited),
+        "visited_pages": visited_pages,
         "captured_requests": len(recorder.captures),
         "script_candidates": len(asset_candidates),
         "skipped_unsafe_actions": navigation.skipped_unsafe,
         "login_confirmed": int(login_outcome.confirmed),
         "login_requests": len(recorder.login_requests),
         "menu_actions": navigation.menu_actions,
+        "safe_actions": navigation.action_count,
         "cross_origin_api_candidates": len(recorder.cross_origin_api_origins),
         "trusted_api_origins": len(recorder.trusted_api_origins),
         "mislabeled_json_responses": recorder.mislabeled_json_responses,
         "rejected_content_types": recorder.rejected_content_types,
+        "candidate_count": len(candidate_ledger),
+        "module_coverage": navigation.module_coverage,
+        "candidate_ledger": candidate_ledger,
     }
     return DiscoveryResult(
         source="playwright-network",

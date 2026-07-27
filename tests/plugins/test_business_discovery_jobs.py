@@ -51,6 +51,18 @@ def test_discovery_job_persists_secret_free_progress(tmp_path, monkeypatch):
                 "visited_pages": 2,
                 "captured_requests": 4,
                 "validated_operations": 3,
+                "candidate_ledger": [{
+                    "candidate_id": "candidate-1",
+                    "source": "network",
+                    "method": "GET",
+                    "path": "/api/records",
+                    "page": "库存管理",
+                    "action": "查询",
+                    "status": "validated",
+                    "reason": "validated_read_only",
+                    "operation_id": "listRecords",
+                    "response_value": "must-not-persist",
+                }],
             },
             "message": "自动发现完成",
         }
@@ -64,6 +76,8 @@ def test_discovery_job_persists_secret_free_progress(tmp_path, monkeypatch):
     stored = (tmp_path / "business_discovery_jobs.json").read_text(encoding="utf-8")
     assert "playwright-network" in stored
     assert "password" not in stored.lower()
+    assert "must-not-persist" not in stored
+    assert completed["report"]["candidate_ledger"][0]["reason"] == "validated_read_only"
     assert json.loads(stored)["jobs"][started["id"]]["progress"] == 100
 
 
