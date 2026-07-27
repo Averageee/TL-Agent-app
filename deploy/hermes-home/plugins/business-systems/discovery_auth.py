@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any, Dict
 
-from .discovery_common import TOKEN_NAMES
+from .discovery_common import TOKEN_NAMES, browser_app_ready_timeout_ms
 from .models import SystemProfile
 
 
@@ -173,15 +173,29 @@ def login(
         fill_safe_controls(page, credentials)
         return LoginOutcome()
     password = page.locator("input[type='password']:visible").first
+    app_ready_timeout_ms = browser_app_ready_timeout_ms(profile)
+    if password.count() == 0:
+        try:
+            password.wait_for(state="visible", timeout=app_ready_timeout_ms)
+        except Exception:
+            pass
     username = page.locator(
         "input[autocomplete='username']:visible, input[type='email']:visible, "
         "input[type='tel']:visible, input[type='text']:visible"
     ).first
     if password.count() == 0 or username.count() == 0:
-        raise RuntimeError("username/password login form was not detected")
+        raise RuntimeError(
+            "登录页加载完成，但 "
+            f"{app_ready_timeout_ms // 1000} 秒内未显示用户名/密码表单"
+        )
     info = password.evaluate(
         "el => ({password_field:el.name || 'password', username_field:(Array.from(document.querySelectorAll('input')).find(x => x !== el && ['text','email','tel'].includes(x.type || 'text')) || {}).name || 'username', form_action:el.form ? new URL(el.form.action || location.href, location.href).href : '', form_method:el.form ? String(el.form.method || 'GET').toUpperCase() : ''})"
     )
+    if isinstance(info, dict) and hasattr(recorder, "set_login_fields"):
+        recorder.set_login_fields(
+            str(info.get("username_field") or ""),
+            str(info.get("password_field") or ""),
+        )
     before_url = page.url
     username.fill(credentials.get("username", ""))
     password.fill(credentials.get("password", ""))

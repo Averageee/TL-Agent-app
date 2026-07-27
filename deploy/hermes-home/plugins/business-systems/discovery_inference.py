@@ -25,8 +25,12 @@ from .discovery_common import (
 from .models import OperationDefinition, OperationParameter, SystemProfile
 
 
-_USERNAME_FIELD = re.compile(r"user|account|login|employee|phone|mobile|name|用户|账号", re.IGNORECASE)
+_USERNAME_FIELD = re.compile(
+    r"user(?:name)?|account|login(?:name)?|employee|phone|mobile|用户|账号",
+    re.IGNORECASE,
+)
 _PASSWORD_FIELD = re.compile(r"password|passwd|pwd|secret|密码", re.IGNORECASE)
+_EPHEMERAL_LOGIN_FIELD = re.compile(r"captcha|verification|verify|otp|验证码", re.IGNORECASE)
 
 
 def _token_path(value: Any, prefix: str = "", depth: int = 0) -> str:
@@ -71,8 +75,10 @@ def login_configuration(
         return dict(profile.connector_config)
     login_capture = next((
         item for item in captures
+        if any(_PASSWORD_FIELD.search(str(key)) for key in item.get("body", {}))
+    ), None) or next((
+        item for item in captures
         if item.get("label") == "login"
-        or any(SECRET_NAME.search(str(key)) for key in item.get("body", {}))
     ), None)
     login_url = str((login_capture or {}).get("url") or login_info.get("form_action") or "")
     if not login_url or not origin_allowed(profile, login_url):
@@ -80,12 +86,26 @@ def login_configuration(
     login_body = (login_capture or {}).get("response_body")
     token_path = _token_path(login_body)
     username_field, password_field = _credential_fields(login_capture or {}, login_info)
+    login_extra_fields = {
+        str(key)[:80]: safe_scalar(value)
+        for key, value in (login_capture or {}).get("body", {}).items()
+        if (
+            str(key) not in {username_field, password_field}
+            and not SECRET_NAME.search(str(key))
+            and not _USERNAME_FIELD.search(str(key))
+            and not _PASSWORD_FIELD.search(str(key))
+            and not _EPHEMERAL_LOGIN_FIELD.search(str(key))
+            and value != "***"
+            and safe_scalar(value) is not None
+        )
+    }
     config = dict(profile.connector_config)
     config.update({
         "login_path": operation_path(profile, login_url),
         "login_encoding": str((login_capture or {}).get("request_encoding") or "form"),
         "username_field": username_field,
         "password_field": password_field,
+        "login_extra_fields": dict(list(login_extra_fields.items())[:20]),
         "token_path": token_path,
         "token_header": "Authorization",
         "token_prefix": "Bearer" if token_path else "",

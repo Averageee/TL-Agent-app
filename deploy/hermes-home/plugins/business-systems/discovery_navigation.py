@@ -7,7 +7,12 @@ from typing import Any, Callable, Dict
 from urllib.parse import urlsplit, urlunsplit
 
 from .discovery_auth import fill_safe_controls
-from .discovery_common import SAFE_TEXT, UNSAFE_TEXT, same_origin
+from .discovery_common import (
+    SAFE_TEXT,
+    UNSAFE_TEXT,
+    browser_navigation_timeout_ms,
+    same_origin,
+)
 from .models import SystemProfile
 
 
@@ -92,7 +97,11 @@ def explore_pages(
             continue
         if page.url != target:
             try:
-                page.goto(target, wait_until="domcontentloaded", timeout=profile.timeout_seconds * 1000)
+                page.goto(
+                    target,
+                    wait_until="domcontentloaded",
+                    timeout=browser_navigation_timeout_ms(profile),
+                )
             except Exception:
                 continue
         visited.add(target_key)

@@ -8,7 +8,13 @@ from typing import Any, Callable, Dict
 
 from .discovery_auth import login
 from .discovery_capture import NetworkRecorder, script_candidates
-from .discovery_common import find_row_list, response_fields, same_origin, semantic_tags
+from .discovery_common import (
+    browser_navigation_timeout_ms,
+    find_row_list,
+    response_fields,
+    same_origin,
+    semantic_tags,
+)
 from .discovery_inference import build_operations, login_configuration
 from .discovery_navigation import explore_pages
 from .models import DiscoveryResult, OperationCatalog, SystemProfile
@@ -28,6 +34,7 @@ def discover_with_browser(
 ) -> DiscoveryResult:
     """Use Playwright to log in, explore safe UI actions and capture read APIs."""
     try:
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
         from playwright.sync_api import sync_playwright
     except ImportError as exc:  # pragma: no cover - environment dependent
         raise RuntimeError("Playwright is not installed for business discovery") from exc
@@ -77,7 +84,19 @@ def discover_with_browser(
         recorder.attach(page)
         try:
             update(phase="authenticating", progress=8, message="正在登录业务系统")
-            page.goto(profile.base_url, wait_until="domcontentloaded", timeout=profile.timeout_seconds * 1000)
+            navigation_timeout_ms = browser_navigation_timeout_ms(profile)
+            try:
+                page.goto(
+                    profile.base_url,
+                    wait_until="domcontentloaded",
+                    timeout=navigation_timeout_ms,
+                )
+            except PlaywrightTimeoutError as exc:
+                raise RuntimeError(
+                    "业务系统页面未能在 "
+                    f"{navigation_timeout_ms // 1000} 秒内完成初始加载；"
+                    "请检查服务器到该系统的网络以及页面静态资源"
+                ) from exc
             current["page_title"] = page.title()
             for src in page.locator("script[src]").evaluate_all("items => items.map(x => x.src)"):
                 script_urls.add(str(src))

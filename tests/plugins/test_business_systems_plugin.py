@@ -139,6 +139,154 @@ def _model_call(plugin, **args):
     return json.loads(plugin._handle(args))
 
 
+def test_browser_navigation_timeout_is_separate_from_api_timeout():
+    plugin = _load_plugin()
+    common = sys.modules[f"{plugin.__name__}.discovery_common"]
+    models = sys.modules[f"{plugin.__name__}.models"]
+    profile = models.SystemProfile(
+        id="slow-spa",
+        name="Slow SPA",
+        connector_type="rest_json",
+        base_url="https://example.com/login",
+        credential=models.CredentialRef(provider="shared:slow-spa", auth_type="form"),
+        timeout_seconds=20,
+    )
+
+    assert common.browser_navigation_timeout_ms(profile) == 60_000
+    assert common.browser_app_ready_timeout_ms(profile) == 20_000
+    assert common.browser_navigation_timeout_ms(
+        models.SystemProfile(**{**profile.__dict__, "timeout_seconds": 90})
+    ) == 90_000
+    assert common.browser_app_ready_timeout_ms(
+        models.SystemProfile(**{**profile.__dict__, "timeout_seconds": 90})
+    ) == 30_000
+
+
+def test_login_capture_ignores_auxiliary_post_and_redacts_credentials():
+    plugin = _load_plugin()
+    capture = sys.modules[f"{plugin.__name__}.discovery_capture"]
+    models = sys.modules[f"{plugin.__name__}.models"]
+    profile = models.SystemProfile(
+        id="complex-login",
+        name="Complex Login",
+        connector_type="rest_json",
+        base_url="https://example.com/login",
+        credential=models.CredentialRef(provider="shared:complex-login", auth_type="form"),
+    )
+    recorder = capture.NetworkRecorder(profile, {"label": "login", "page_title": "Login"})
+
+    class _Request:
+        method = "POST"
+        resource_type = "xhr"
+        headers = {"content-type": "application/json"}
+
+        def __init__(self, url, body):
+            self.url = url
+            self.post_data_json = body
+            self.post_data = json.dumps(body)
+
+    recorder._capture_request(_Request("https://example.com/captcha", {"captchaType": "blockPuzzle"}))
+    recorder._capture_request(_Request("https://example.com/session", {
+        "username": "operator",
+        "password": "private",
+        "tenantName": "",
+        "rememberMe": True,
+    }))
+
+    assert len(recorder.login_requests) == 1
+    stored = recorder.login_requests[0]["body"]
+    assert stored == {
+        "username": "***",
+        "password": "***",
+        "tenantName": "",
+        "rememberMe": True,
+    }
+
+    recorder.set_login_fields("employeeId", "secretValue")
+    recorder._capture_request(_Request("https://example.com/traditional-session", {
+        "employeeId": "operator",
+        "secretValue": "private",
+    }))
+    assert len(recorder.login_requests) == 2
+    assert recorder.login_requests[1]["body"] == {
+        "employeeId": "***",
+        "secretValue": "***",
+    }
+
+
+def test_login_configuration_prefers_credentials_and_replays_safe_extra_fields():
+    plugin = _load_plugin()
+    discovery = sys.modules[f"{plugin.__name__}.discovery"]
+    connectors = sys.modules[f"{plugin.__name__}.connectors"]
+    models = sys.modules[f"{plugin.__name__}.models"]
+    profile = models.SystemProfile(
+        id="complex-login",
+        name="Complex Login",
+        connector_type="rest_json",
+        base_url="https://example.com/login",
+        credential=models.CredentialRef(provider="shared:complex-login", auth_type="form"),
+    )
+    config = discovery._login_configuration(profile, {}, [
+        {
+            "label": "login",
+            "url": "https://example.com/captcha",
+            "request_encoding": "json",
+            "body": {"captchaType": "***"},
+            "response_body": {"repData": {"token": "***"}},
+        },
+        {
+            "label": "login",
+            "url": "https://example.com/session",
+            "request_encoding": "json",
+            "body": {
+                "username": "***",
+                "password": "***",
+                "tenantName": "",
+                "rememberMe": True,
+            },
+            "response_body": {"data": {"access_token": "***"}},
+        },
+    ])
+
+    assert config["login_path"] == "https://example.com/session"
+    assert config["username_field"] == "username"
+    assert config["password_field"] == "password"
+    assert config["login_extra_fields"] == {"tenantName": "", "rememberMe": True}
+    assert config["token_path"] == "data.access_token"
+
+    class _Response:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"data": {"access_token": "runtime-token"}}
+
+    class _Client:
+        def __init__(self):
+            self.headers = {}
+            self.payload = None
+
+        def post(self, _url, *, json=None, data=None):
+            self.payload = json if json is not None else data
+            return _Response()
+
+    client = _Client()
+    replay_profile = models.SystemProfile(**{**profile.__dict__, "connector_config": config})
+    connectors.RestJsonConnector()._login_form(
+        client,
+        replay_profile,
+        {"username": "operator", "password": "private"},
+    )
+
+    assert client.payload == {
+        "tenantName": "",
+        "rememberMe": True,
+        "username": "operator",
+        "password": "private",
+    }
+    assert client.headers["Authorization"] == "Bearer runtime-token"
+
+
 def test_tool_schema_exposes_safe_high_level_actions_only():
     plugin = _load_plugin()
     captured = {}

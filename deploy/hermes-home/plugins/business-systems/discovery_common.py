@@ -25,6 +25,20 @@ SECRET_NAME = re.compile(
     re.IGNORECASE,
 )
 TOKEN_NAMES = ("access_token", "accessToken", "token", "id_token", "jwt")
+MIN_BROWSER_NAVIGATION_TIMEOUT_SECONDS = 60
+MIN_BROWSER_APP_READY_TIMEOUT_SECONDS = 10
+MAX_BROWSER_APP_READY_TIMEOUT_SECONDS = 30
+
+
+def browser_navigation_timeout_ms(profile: Any) -> int:
+    """Allow complex SPA assets to load without changing API request timeouts."""
+    return max(MIN_BROWSER_NAVIGATION_TIMEOUT_SECONDS, int(profile.timeout_seconds)) * 1000
+
+
+def browser_app_ready_timeout_ms(profile: Any) -> int:
+    """Bound the extra wait for a SPA to render its interactive application."""
+    seconds = max(MIN_BROWSER_APP_READY_TIMEOUT_SECONDS, int(profile.timeout_seconds))
+    return min(MAX_BROWSER_APP_READY_TIMEOUT_SECONDS, seconds) * 1000
 
 
 def find_row_list(value: Any, prefix: str = "") -> tuple[str, list[Any] | None]:

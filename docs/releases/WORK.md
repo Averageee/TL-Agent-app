@@ -1,5 +1,26 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-27：复杂业务系统登录请求重放修复（✅ 已部署）
+
+- 真实净水厂系统的登录按钮先请求验证码配置，再提交账号、密码、空租户名和记住登录标记；旧发现器错误选择第一个辅助 POST 作为登录模板。
+- 登录证据改为只认含真实密码字段的 POST，并由登录 DOM 显式传递非标准字段名、按凭据字段选择模板；用户名、密码、验证码和 Token 继续完全脱敏，只保留重放所需的安全固定标量字段。
+- 新增辅助 POST 排除、登录模板选择及固定字段重放回归；生产 `py_compile`、专项测试 `21 passed`、真实 Chrome integration `4 passed`。
+- 最新净水厂连接正式重新发现后，8 个候选中 7 个通过只读验证并发布、1 个安全跳过；登录请求数恢复为 1，已发布操作均有 `rows_path`。
+- 后端 Git 源码和可重建运行时插件已部署，gateway 本轮重启一次；前端与 nginx 未修改。运行数据最小备份位于 `/usr/local/lib/agent-deploy/backups/complex-login-replay-20260727-102125`。
+- 最终 gateway/nginx active，gateway PID `607621`、`NRestarts=0`、`Result=success` 且最近 10 分钟无 error；首页与 `/health` 为 200，未登录 `/api/auth/me` 为 401。
+- 详见 `docs/releases/2026-07-27-复杂业务系统登录请求重放修复-v1.zh-CN.md`。
+
+## 2026-07-27：复杂 SPA 业务系统首屏加载超时修复（✅ 已部署）
+
+- 业务系统浏览器发现不再把默认 20 秒 REST API 超时直接用于复杂 SPA 页面导航；首屏和后续同源页面导航统一获得至少 60 秒的有界加载时间。
+- 真实净水厂系统从生产服务器访问正常，但约 14 MB 首屏脚本使 `domcontentloaded` 约 21 秒才触发，Vue 登录表单还会继续异步挂载；原 `Page.goto: Timeout 20000ms exceeded` 属于发现器提前终止。
+- 网页表单认证在页面生命周期完成后会再有界等待应用渲染，避免导航超时修复后紧接着误报“未检测到登录表单”。
+- 首屏仍超时时改为无地址、无凭据的中文诊断；前端、运行配置和凭据均不修改。
+- 生产 `py_compile` 和相关测试通过（`19 passed`）；无凭据真实 Chrome 验证在 `19.478` 秒内显示登录页、1 个密码框和 1 个登录按钮。
+- 后端 Git 源码和可重建运行时插件已部署，最终 gateway 已加载新代码；前端与 nginx 未修改，未产生非 Git backup。
+- 最终 gateway/nginx active，gateway PID `593785`、`NRestarts=0`、`Result=success` 且最近 10 分钟无 error；首页与 `/health` 为 200，未登录 `/api/auth/me` 为 401。
+- 详见 `docs/releases/2026-07-27-复杂SPA业务系统首屏加载超时修复-v1.zh-CN.md`。
+
 ## 2026-07-23：业务系统后台统一配置（✅ 已部署）
 
 - 业务系统连接从用户级配置迁移为管理后台统一配置；`business_systems.json` 使用 `$shared` 保存平台级系统目录，所有已登录用户复用现有自然语言只读查询链路，个人 WorkflowRecipe 继续按工号隔离。

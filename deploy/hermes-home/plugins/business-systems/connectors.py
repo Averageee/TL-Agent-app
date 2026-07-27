@@ -216,10 +216,20 @@ class RestJsonConnector(BusinessConnector):
             raise ConnectorError("form login has not been discovered yet")
         username_field = str(config.get("username_field") or "username")
         password_field = str(config.get("password_field") or "password")
+        raw_extra_fields = config.get("login_extra_fields")
         payload = {
-            username_field: credentials.get("username", ""),
-            password_field: credentials.get("password", ""),
+            str(key)[:80]: value
+            for key, value in (
+                raw_extra_fields.items() if isinstance(raw_extra_fields, dict) else []
+            )
+            if (
+                str(key) not in {username_field, password_field}
+                and str(key).lower() not in _SECRET_KEYS
+                and isinstance(value, (str, int, float, bool, type(None)))
+            )
         }
+        payload[username_field] = credentials.get("username", "")
+        payload[password_field] = credentials.get("password", "")
         url = _same_origin_url(profile, login_path)
         if str(config.get("login_encoding") or "json") == "form":
             response = client.post(url, data=payload)

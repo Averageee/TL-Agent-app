@@ -7,7 +7,15 @@ import re
 from typing import Any, Dict
 from urllib.parse import urlsplit
 
-from .discovery_common import origin_allowed, redact, request_body, same_origin, url_origin
+from .discovery_common import (
+    SECRET_NAME,
+    origin_allowed,
+    redact,
+    request_body,
+    safe_scalar,
+    same_origin,
+    url_origin,
+)
 from .models import SystemProfile
 
 
@@ -15,6 +23,12 @@ MAX_CAPTURES = 300
 MAX_RESPONSE_BYTES = 2_000_000
 MAX_SCRIPT_BYTES = 1_000_000
 _NETWORK_RESOURCE_TYPES = {"document", "xhr", "fetch"}
+_LOGIN_USERNAME_FIELD = re.compile(
+    r"user(?:name)?|account|login(?:name)?|employee|phone|mobile|用户|账号",
+    re.IGNORECASE,
+)
+_LOGIN_PASSWORD_FIELD = re.compile(r"password|passwd|pwd|密码", re.IGNORECASE)
+_LOGIN_EPHEMERAL_FIELD = re.compile(r"captcha|verification|verify|otp|验证码", re.IGNORECASE)
 
 
 class NetworkRecorder:
@@ -31,6 +45,8 @@ class NetworkRecorder:
         self.page_error_count = 0
         self.mislabeled_json_responses = 0
         self.rejected_content_types = 0
+        self.login_username_field = ""
+        self.login_password_field = ""
         self._requests: Dict[tuple[str, str], list[Dict[str, Any]]] = {}
 
     def attach(self, page: Any) -> None:
@@ -41,6 +57,10 @@ class NetworkRecorder:
     def _count_page_error(self, _error: Any) -> None:
         self.page_error_count += 1
 
+    def set_login_fields(self, username_field: str, password_field: str) -> None:
+        self.login_username_field = str(username_field or "")[:80]
+        self.login_password_field = str(password_field or "")[:80]
+
     def _capture_request(self, request: Any) -> None:
         method = str(request.method or "GET").upper()
         resource_type = str(request.resource_type or "")
@@ -49,12 +69,27 @@ class NetworkRecorder:
             self.current.get("label") == "login"
             and method == "POST"
             and resource_type in _NETWORK_RESOURCE_TYPES
+            and any(
+                str(key) == self.login_password_field
+                or _LOGIN_PASSWORD_FIELD.search(str(key))
+                for key in body
+            )
         )
         label = "login" if is_login else ("" if self.current.get("label") == "login" else self.current.get("label", ""))
         stored_body = body
         if is_login:
             stored_body = {
-                key: value if value is None or value == "" or isinstance(value, bool) else "***"
+                key: (
+                    "***"
+                    if (
+                        SECRET_NAME.search(str(key))
+                        or str(key) in {self.login_username_field, self.login_password_field}
+                        or _LOGIN_USERNAME_FIELD.search(str(key))
+                        or _LOGIN_PASSWORD_FIELD.search(str(key))
+                        or _LOGIN_EPHEMERAL_FIELD.search(str(key))
+                    )
+                    else safe_scalar(value)
+                )
                 for key, value in body.items()
             }
         record = {
