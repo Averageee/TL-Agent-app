@@ -1,4 +1,7 @@
 import asyncio
+import json
+import zipfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -29,6 +32,8 @@ def test_create_xlsx_is_owner_scoped_and_blocks_formula_injection(tmp_path, monk
     assert owned is not None
     assert owned["filename"] == "八厂水位汇总.xlsx"
     assert owned["row_count"] == 2
+    assert artifact["preview"]["kind"] == "table"
+    assert artifact["preview"]["rows"][0] == ["水厂", "水位(m)", "备注"]
     assert business_artifacts.get_artifact("u1002", artifact["id"]) is None
 
     from openpyxl import load_workbook
@@ -76,3 +81,81 @@ def test_business_artifact_download_preserves_auth_and_not_found():
             _adapter(), SimpleNamespace(match_info={"artifact_id": "0" * 32})
         ))
     assert missing.status == 404
+
+
+def test_register_text_and_bundle_more_than_six_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    artifacts = []
+    for index in range(7):
+        source = tmp_path / f"report-{index + 1}.txt"
+        source.write_text(f"report {index + 1}", encoding="utf-8")
+        artifacts.append(business_artifacts.register_file("u1001", source, session_id="session-1"))
+
+    finalized = business_artifacts.finalize_artifacts(
+        "u1001", artifacts, title="七份报告", session_id="session-1"
+    )
+
+    assert len(finalized) == 1
+    bundled = finalized[0]
+    assert bundled["extension"] == "zip"
+    assert bundled["file_count"] == 7
+    assert bundled["preview"]["kind"] == "archive-list"
+    owned = business_artifacts.get_artifact("u1001", bundled["id"])
+    with zipfile.ZipFile(owned["path"]) as archive:
+        names = archive.namelist()
+        assert "文件清单.txt" in names
+        assert len([name for name in names if name.startswith("report-")]) == 7
+
+
+def test_finalize_keeps_six_owned_artifacts_and_rejects_foreign_ids(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    source = tmp_path / "data.json"
+    source.write_text(json.dumps({"ok": True}), encoding="utf-8")
+    owned = [
+        business_artifacts.register_file("u1001", source, filename=f"data-{index}.json")
+        for index in range(6)
+    ]
+    foreign = business_artifacts.register_file("u1002", source, filename="foreign.json")
+
+    finalized = business_artifacts.finalize_artifacts("u1001", [*owned, foreign])
+
+    assert [item["id"] for item in finalized] == [item["id"] for item in owned]
+    assert all(item["preview"]["kind"] == "text" for item in finalized)
+
+
+def test_office_registration_creates_pdf_preview_when_converter_succeeds(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    source = tmp_path / "report.docx"
+    source.write_bytes(b"fake docx for converter contract")
+
+    def fake_convert(command, **_kwargs):
+        output_dir = Path(command[command.index("--outdir") + 1])
+        (output_dir / f"{Path(command[-1]).stem}.pdf").write_bytes(b"%PDF-1.4\n%%EOF")
+
+    monkeypatch.setattr("gateway.business_artifacts.shutil.which", lambda _name: "/usr/bin/libreoffice")
+    monkeypatch.setattr("gateway.business_artifacts.subprocess.run", fake_convert)
+
+    artifact = business_artifacts.register_file("u1001", source)
+    owned = business_artifacts.get_artifact("u1001", artifact["id"])
+
+    assert artifact["preview"]["kind"] == "pdf"
+    assert artifact["preview"]["url"].endswith("/preview")
+    assert owned["preview_path"].read_bytes().startswith(b"%PDF")
+
+
+def test_generic_artifact_metadata_and_preview_enforce_owner(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    image = tmp_path / "preview.png"
+    image.write_bytes(b"not-a-real-image-but-safe-to-serve")
+    artifact = business_artifacts.register_file("u1001", image)
+    request = SimpleNamespace(match_info={"artifact_id": artifact["id"]})
+
+    metadata = asyncio.run(APIServerAdapter._handle_artifact_metadata(_adapter(), request))
+    preview = asyncio.run(APIServerAdapter._handle_artifact_preview(_adapter(), request))
+    forbidden = asyncio.run(APIServerAdapter._handle_artifact_metadata(_adapter("u1002"), request))
+
+    assert metadata.status == 200
+    assert metadata.body
+    assert isinstance(preview, web.FileResponse)
+    assert preview.headers["Content-Disposition"] == "inline"
+    assert forbidden.status == 404

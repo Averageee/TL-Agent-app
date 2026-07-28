@@ -6343,21 +6343,39 @@ FETCH FIRST 10001 ROWS ONLY
         }
         return web.FileResponse(path=document["path"], headers=headers)
 
-    async def _handle_business_artifact_download(self, request: "web.Request") -> "web.Response":
-        """GET /api/business-artifacts/{artifact_id}/download - download an owned Run artifact."""
+    async def _owned_artifact(self, request: "web.Request"):
         auth_err = self._check_auth(request)
         if auth_err:
-            return auth_err
+            return None, auth_err
         user, user_err = self._current_web_user_id_or_error(request)
         if user_err is not None:
-            return user_err
+            return None, user_err
         artifact_id = str(request.match_info.get("artifact_id") or "").strip()
         from gateway.business_artifacts import get_artifact
 
         loop = asyncio.get_running_loop()
         artifact = await loop.run_in_executor(None, lambda: get_artifact(user, artifact_id))
         if artifact is None:
-            return web.json_response(_openai_error("文件不存在", code="not_found"), status=404)
+            return None, web.json_response(_openai_error("文件不存在", code="not_found"), status=404)
+        return artifact, None
+
+    async def _handle_artifact_metadata(self, request: "web.Request") -> "web.Response":
+        """GET /api/artifacts/{artifact_id} - return safe owner-scoped metadata."""
+        artifact, error = await self._owned_artifact(request)
+        if error is not None:
+            return error
+        from gateway.business_artifacts import public_artifact
+
+        return web.json_response(
+            {"object": "artifact", "artifact": public_artifact(artifact)},
+            headers={"Cache-Control": "private, no-store"},
+        )
+
+    async def _handle_artifact_download(self, request: "web.Request") -> "web.Response":
+        """GET /api/artifacts/{artifact_id}/download - download an owned artifact."""
+        artifact, error = await self._owned_artifact(request)
+        if error is not None:
+            return error
         headers = {
             "Content-Type": str(artifact["mime"]),
             "Content-Disposition": (
@@ -6367,6 +6385,37 @@ FETCH FIRST 10001 ROWS ONLY
             "Cache-Control": "private, no-store",
         }
         return web.FileResponse(path=artifact["path"], headers=headers)
+
+    async def _handle_artifact_preview(self, request: "web.Request") -> "web.Response":
+        """GET /api/artifacts/{artifact_id}/preview - serve a safe inline preview."""
+        artifact, error = await self._owned_artifact(request)
+        if error is not None:
+            return error
+        preview = artifact.get("preview") if isinstance(artifact.get("preview"), dict) else {}
+        kind = str(preview.get("kind") or "none")
+        if kind == "image":
+            preview_path = artifact["path"]
+            preview_mime = str(artifact.get("mime") or "application/octet-stream")
+        elif kind == "pdf":
+            preview_path = artifact.get("preview_path") or artifact["path"]
+            preview_mime = "application/pdf"
+        else:
+            return web.json_response(
+                _openai_error("该文件没有页面预览", code="preview_unavailable"),
+                status=404,
+            )
+        headers = {
+            "Content-Type": preview_mime,
+            "Content-Disposition": "inline",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            "Content-Security-Policy": "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
+        }
+        return web.FileResponse(path=preview_path, headers=headers)
+
+    async def _handle_business_artifact_download(self, request: "web.Request") -> "web.Response":
+        """Compatibility route for artifacts created before the generic API."""
+        return await self._handle_artifact_download(request)
 
     @staticmethod
     def _dispatch_business_system(
@@ -8866,7 +8915,17 @@ FETCH FIRST 10001 ROWS ONLY
             if d.exists():
                 for f in sorted(d.glob("*.md"), reverse=True)[:20]:
                     try:
-                        runs.append({"timestamp": f.stem, "content": f.read_text(encoding="utf-8")})
+                        artifacts_path = f.with_suffix(".artifacts.json")
+                        artifacts = []
+                        if artifacts_path.is_file():
+                            loaded = json.loads(artifacts_path.read_text(encoding="utf-8"))
+                            if isinstance(loaded, list):
+                                artifacts = [item for item in loaded if isinstance(item, dict)]
+                        runs.append({
+                            "timestamp": f.stem,
+                            "content": f.read_text(encoding="utf-8"),
+                            "artifacts": artifacts,
+                        })
                     except Exception:
                         pass
             return web.json_response({"runs": runs})
@@ -8944,13 +9003,16 @@ FETCH FIRST 10001 ROWS ONLY
             "queued",
             created_at=created_at,
             session_id=session_id,
+            owner=owner_key,
             model=self._model_name,
             job_id=job_id,
+            artifacts=[],
         )
 
         async def _run_and_close():
             final_response = ""
             failed_error = None
+            artifacts: List[Dict[str, Any]] = []
             try:
                 self._set_run_status(run_id, "running")
                 agent = self._create_agent(
@@ -9008,6 +9070,7 @@ FETCH FIRST 10001 ROWS ONLY
                         session_tokens = set_session_vars(
                             platform="api_server",
                             session_key=owner_key,
+                            user_id=owner_key,
                         )
                         # 「立即运行」是用户本人手动触发、在前端实时盯着的操作,且未接入
                         # 交互式审批 UI。经用户明确授权(2026-06-22),给这一次运行开启
@@ -9054,13 +9117,42 @@ FETCH FIRST 10001 ROWS ONLY
                     })
                     self._set_run_status(run_id, "failed", error=failed_error, last_event="run.failed")
                 else:
+                    raw_artifacts = list(
+                        self._run_statuses.get(run_id, {}).get("artifacts") or []
+                    )
+                    if raw_artifacts:
+                        from gateway.business_artifacts import finalize_artifacts
+
+                        artifacts = await asyncio.get_running_loop().run_in_executor(
+                            None,
+                            lambda: finalize_artifacts(
+                                owner_key,
+                                raw_artifacts,
+                                title=job_name[:80],
+                                session_id=session_id,
+                            ),
+                        )
+                    for artifact in artifacts:
+                        q.put_nowait({
+                            "event": "artifact.created",
+                            "run_id": run_id,
+                            "timestamp": time.time(),
+                            "artifact": artifact,
+                        })
                     q.put_nowait({
                         "event": "run.completed",
                         "run_id": run_id,
                         "timestamp": time.time(),
                         "output": final_response,
+                        "artifacts": artifacts,
                     })
-                    self._set_run_status(run_id, "completed", output=final_response, last_event="run.completed")
+                    self._set_run_status(
+                        run_id,
+                        "completed",
+                        output=final_response,
+                        artifacts=artifacts,
+                        last_event="run.completed",
+                    )
             except asyncio.CancelledError:
                 self._set_run_status(run_id, "cancelled", last_event="run.cancelled")
                 try:
@@ -9092,7 +9184,19 @@ FETCH FIRST 10001 ROWS ONLY
                         f"---\n\n"
                         f"{body}\n"
                     )
-                    save_job_output(job_id, doc)
+                    output_file = save_job_output(job_id, doc)
+                    if artifacts:
+                        artifacts_path = output_file.with_suffix(".artifacts.json")
+                        artifacts_tmp = artifacts_path.with_suffix(".json.tmp")
+                        artifacts_tmp.write_text(
+                            json.dumps(artifacts, ensure_ascii=False),
+                            encoding="utf-8",
+                        )
+                        artifacts_tmp.replace(artifacts_path)
+                        try:
+                            os.chmod(artifacts_path, 0o600)
+                        except OSError:
+                            pass
                 except Exception:
                     logger.exception("[api_server] run-now save_job_output failed for %s", job_id)
                 try:
@@ -9383,6 +9487,55 @@ FETCH FIRST 10001 ROWS ONLY
         self._run_statuses[run_id] = current
         return current
 
+    @staticmethod
+    def _tool_result_artifacts(result: Any) -> List[Dict[str, Any]]:
+        """Extract artifact descriptors from a structured tool result."""
+        if isinstance(result, str):
+            try:
+                result = json.loads(result)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return []
+        if not isinstance(result, dict):
+            return []
+        candidates: List[Dict[str, Any]] = []
+        artifact = result.get("artifact")
+        if isinstance(artifact, dict):
+            candidates.append(artifact)
+        artifacts = result.get("artifacts")
+        if isinstance(artifacts, list):
+            candidates.extend(item for item in artifacts if isinstance(item, dict))
+        return candidates
+
+    def _capture_run_artifacts(self, run_id: str, result: Any) -> List[Dict[str, Any]]:
+        """Validate tool-produced artifact IDs against the authenticated run owner."""
+        candidates = self._tool_result_artifacts(result)
+        if not candidates:
+            return list(self._run_statuses.get(run_id, {}).get("artifacts") or [])
+        current = self._run_statuses.get(run_id, {})
+        owner = str(current.get("owner") or "")
+        if not owner:
+            return list(current.get("artifacts") or [])
+        from gateway.business_artifacts import get_artifact, public_artifact
+
+        captured = list(current.get("artifacts") or [])
+        seen = {str(item.get("id") or "") for item in captured if isinstance(item, dict)}
+        for candidate in candidates:
+            artifact_id = str(candidate.get("id") or "")
+            if not artifact_id or artifact_id in seen:
+                continue
+            artifact = get_artifact(owner, artifact_id)
+            if artifact is None:
+                continue
+            captured.append(public_artifact(artifact))
+            seen.add(artifact_id)
+        if captured != list(current.get("artifacts") or []):
+            self._set_run_status(
+                run_id,
+                current.get("status", "running"),
+                artifacts=captured,
+            )
+        return captured
+
     def _prune_business_workflow_candidates(self, owner: str) -> None:
         """Keep only the newest few in-memory candidates for one user."""
         candidates = []
@@ -9464,6 +9617,8 @@ FETCH FIRST 10001 ROWS ONLY
                     "preview": preview,
                 })
             elif event_type == "tool.completed":
+                current = self._run_statuses.get(run_id, {})
+                self._capture_run_artifacts(run_id, kwargs.get("result"))
                 current = self._run_statuses.get(run_id, {})
                 workflow_candidate = current.get("business_workflow_candidate")
                 tool_calls = list(current.get("tool_calls") or [])
@@ -10131,6 +10286,7 @@ FETCH FIRST 10001 ROWS ONLY
                 if isinstance(item, dict) and str(item.get("name") or "").strip()
             ] if isinstance(raw_team, list) else [],
             attachment_count=len(run_attachments),
+            artifacts=[],
             activity=[],
             tool_calls=[],
             active_tool=None,
@@ -10284,6 +10440,31 @@ FETCH FIRST 10001 ROWS ONLY
                             business_workflow_steps=[],
                         )
                         self._prune_business_workflow_candidates(run_owner)
+                    raw_artifacts = list(
+                        self._run_statuses.get(run_id, {}).get("artifacts") or []
+                    )
+                    if raw_artifacts:
+                        from gateway.business_artifacts import finalize_artifacts
+
+                        artifact_title = _normalize_chat_content(workflow_source_query).strip()[:80] or "任务文件"
+                        artifacts = await asyncio.get_running_loop().run_in_executor(
+                            None,
+                            lambda: finalize_artifacts(
+                                run_owner,
+                                raw_artifacts,
+                                title=artifact_title,
+                                session_id=str(session_id or ""),
+                            ),
+                        )
+                    else:
+                        artifacts = []
+                    for artifact in artifacts:
+                        q.put_nowait({
+                            "event": "artifact.created",
+                            "run_id": run_id,
+                            "timestamp": time.time(),
+                            "artifact": artifact,
+                        })
                     q.put_nowait({
                         "event": "run.completed",
                         "run_id": run_id,
@@ -10293,6 +10474,7 @@ FETCH FIRST 10001 ROWS ONLY
                         "llm_output_recorded": llm_output_recorded,
                         "usage": usage,
                         "workflow_candidate": workflow_candidate,
+                        "artifacts": artifacts,
                     })
                     self._set_run_status(
                         run_id,
@@ -10301,6 +10483,7 @@ FETCH FIRST 10001 ROWS ONLY
                         llm_output=llm_output,
                         llm_output_recorded=llm_output_recorded,
                         usage=usage,
+                        artifacts=artifacts,
                         last_event="run.completed",
                         active_tool=None,
                     )
@@ -10742,6 +10925,15 @@ FETCH FIRST 10001 ROWS ONLY
             self._app.router.add_patch("/api/feedback/{feedback_id}", self._handle_update_web_feedback)
             self._app.router.add_post("/api/attachments/{session_id}", self._handle_upload_attachment)
             self._app.router.add_get("/api/attachments/{session_id}", self._handle_list_attachments)
+            self._app.router.add_get("/api/artifacts/{artifact_id}", self._handle_artifact_metadata)
+            self._app.router.add_get(
+                "/api/artifacts/{artifact_id}/download",
+                self._handle_artifact_download,
+            )
+            self._app.router.add_get(
+                "/api/artifacts/{artifact_id}/preview",
+                self._handle_artifact_preview,
+            )
             self._app.router.add_get(
                 "/api/business-artifacts/{artifact_id}/download",
                 self._handle_business_artifact_download,

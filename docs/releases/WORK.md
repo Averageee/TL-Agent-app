@@ -1,5 +1,15 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-28：回答文件卡片、统一预览与结构化事件（✅ 已部署）
+
+- 回答文件改用结构化 `artifact.created` 协议，实时 SSE、完成事件、状态轮询、历史会话和自动化结果统一保留文件元数据，并兼容旧 Markdown 下载链接。
+- 文件卡片固定在完整回答下方、操作栏上方；同一轮 1 至 6 个文件独立显示，7 个及以上统一打包为带文件清单的 ZIP。
+- 支持表格、图片、PDF、文本/JSON 预览，Word/PPT 经 LibreOffice 转 PDF，ZIP 显示安全文件清单；失败时降级为下载。
+- 生产已安装 LibreOffice `7.3.7.2` 和 `Noto Sans CJK SC`；后端 `py_compile`、专项测试（`8 passed, 1 warning`）、真实中文 DOCX 转 PDF smoke 通过，前端唯一一次构建通过（621 个模块）。
+- 前后端源码、运行时插件和前端哈希资源已部署；gateway 本轮重启一次，nginx 未修改或 reload。最终两服务 active，gateway PID `930509`，首页/health/auth 为 200/200/401，新资源均为 200，JS/CSS MIME 正确；生产浏览器登录页加载正常。
+- 未修改运行配置、凭据或用户数据，未产生非 Git backup；当前浏览器无生产登录态，未创建测试账号或执行登录后的文件卡片交互测试。
+- 详见 `docs/releases/2026-07-28-回答文件卡片与结构化事件-v1.zh-CN.md` 与前端同日 release。
+
 ## 2026-07-27：业务系统初次注册生命周期与已完成回答停止输出（✅ 已部署）
 
 - 首次业务系统注册改为 `provisioning` 临时连接，只有自动发现成功发布已验证操作后才转为 `active`；失败、取消、启动失败及重启中断会清理临时 profile 和凭据。
@@ -1287,5 +1297,42 @@ WorkBuddy 式「专家」= **配置模板**（非常驻 Agent，运行时按配�
 - 非 Git 数据恢复点为 `/usr/local/lib/agent-deploy/backups/business-discovery-v2-20260727-121643`、`/usr/local/lib/agent-deploy/backups/business-discovery-v2-retry-20260727-122452` 和 `/usr/local/lib/agent-deploy/backups/business-discovery-v2-final-20260727-123657`。
 - 最终 gateway/nginx 均为 active，首页和 `/health` 为 200，未登录 `/api/auth/me` 为 401；新 JS/CSS 为 200 且 MIME 正确，gateway PID `647128`，重启后无 error 级日志，浏览器刷新入口后加载新哈希且控制台为空。
 - 详见前后端 `docs/releases/2026-07-27-复杂业务系统自动发现完整性优化-v1.zh-CN.md` 与 `docs/releases/2026-07-27-业务系统发现报告-v1.zh-CN.md`。
+
+---
+
+# 2026-07-27 前台侧栏会话选中态加深
+
+- 浅色工作区中，当前会话背景调整为 `#8b8886`，hover 仍使用原有浅灰，避免非选中项产生过强视觉反馈。
+- 选中行图标和更多操作按钮同步使用深色前景，保持新背景下的可读性；会话切换逻辑、任务数据和其他侧栏入口不变。
+- 本次仅修改前端 Git 源码和前后端发布文档，不涉及运行配置或非 Git 数据。
+- 本任务唯一一次前端构建通过（619 个模块），生产资源为 `index-BVZ74SDi.js`、`index-39ah2uER.css` 和 `answerChartRuntime-CvBwvmlO.js`；哈希资源先发布，`index.html` 最后覆盖。
+- gateway 未重启，nginx 未修改或 reload，未产生非 Git backup；最终服务均为 active，首页与 `/health` 为 200，未登录 `/api/auth/me` 为 401，新资源 MIME 正确。
+- 生产浏览器确认新 CSS 已加载，选中背景规则计算为 `rgb(139, 136, 134)`，控制台为空；当前无登录会话，未输入凭据进行真实任务列表点击验收。
+- 详见前端 `docs/releases/2026-07-27-前台侧栏会话选中态加深-v1.zh-CN.md`。
+
+---
+
+# 2026-07-28 前台侧栏会话选中态调整
+
+- 按实际视觉反馈，将浅色工作区当前会话背景由 `#8b8886` 调整为 `#C0C0C0`，降低选中态的视觉重量。
+- hover、深色文字和图标、会话切换逻辑及其他侧栏入口保持不变。
+- 本次仅修改前端 Git 源码和前后端发布文档，不涉及运行配置或非 Git 数据。
+- 本任务唯一一次前端构建通过（619 个模块），生产资源为 `index-CT3UOuXd.js`、`index-DbQD0dA1.css` 和 `answerChartRuntime-CvBwvmlO.js`；哈希资源先发布，`index.html` 最后覆盖。
+- gateway 未重启，nginx 未修改或 reload，未产生非 Git backup；最终服务均为 active，首页与 `/health` 为 200，未登录 `/api/auth/me` 为 401，新资源 MIME 正确。
+- 生产浏览器确认新 CSS 已加载，选中背景规则解析为 `silver`，即 `rgb(192, 192, 192)`，页面控制台为空。
+- 详见前端 `docs/releases/2026-07-28-前台侧栏会话选中态调整-v2.zh-CN.md`。
+
+---
+
+# 2026-07-28 前台侧栏互斥选中态
+
+- 新建任务、专家、技能和自动化的选中背景统一为 `#C0C0C0`，hover 保持原浅灰。
+- 历史任务 active 增加当前页面必须为任务详情的条件；进入任一一级导航页面后，原历史任务不再继续高亮。
+- 只收口视觉选中逻辑，不清空 `activeTaskId` 或会话内容，任务数据和接口不变。
+- 本次仅修改前端 Git 源码和前后端发布文档，不涉及运行配置或非 Git 数据。
+- 本任务唯一一次前端构建通过（619 个模块），生产资源为 `index-lnbWCdKy.js`、`index-DRpi9tdd.css` 和 `answerChartRuntime-CvBwvmlO.js`；哈希资源先发布，`index.html` 最后覆盖。
+- gateway 未重启，nginx 未修改或 reload，未产生非 Git backup；最终服务均为 active，首页与 `/health` 为 200，未登录 `/api/auth/me` 为 401，新资源 MIME 正确。
+- 生产浏览器确认一级导航与历史任务 active 均使用 `silver` / `#C0C0C0`，控制台为空；当前无用户登录会话，未进行真实侧栏点击验收。
+- 详见前端 `docs/releases/2026-07-28-前台侧栏互斥选中态-v3.zh-CN.md`。
 
 ---

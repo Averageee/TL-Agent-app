@@ -1635,7 +1635,7 @@ def _export(args: Dict[str, Any], user: str) -> Dict[str, Any]:
     )
     return {
         "artifact": artifact,
-        "message": "Excel 已生成。请在最终回答中原样保留 markdown_link，供用户点击下载。",
+        "message": "Excel 已生成并登记为可下载文件，最终回答只需说明内容，不要重复输出下载链接。",
     }
 
 

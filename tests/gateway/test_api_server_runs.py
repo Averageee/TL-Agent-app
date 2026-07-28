@@ -9,6 +9,7 @@ Covers:
 """
 
 import asyncio
+import json
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +18,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.config import PlatformConfig
+from gateway import business_artifacts
 from gateway.platforms.api_server import (
     APIServerAdapter,
     cors_middleware,
@@ -378,6 +380,45 @@ class TestRunEvents:
                 assert "Hello!" in body
                 assert '"llm_output": "Raw final answer"' in body
                 assert '"llm_output_recorded": true' in body
+
+    @pytest.mark.asyncio
+    async def test_artifact_created_is_emitted_before_completed_and_persisted_in_status(
+        self, adapter, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+        source = tmp_path / "report.txt"
+        source.write_text("artifact preview", encoding="utf-8")
+        artifact = business_artifacts.register_file("test-user", source)
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent = MagicMock()
+
+                def run_conversation(**_kwargs):
+                    callback = mock_create.call_args.kwargs["tool_progress_callback"]
+                    callback(
+                        "tool.completed",
+                        "file_tool",
+                        result=json.dumps({"artifact": artifact}),
+                        duration=0.1,
+                    )
+                    return {"final_response": "文件已生成"}
+
+                mock_agent.run_conversation.side_effect = run_conversation
+                mock_agent.session_prompt_tokens = 0
+                mock_agent.session_completion_tokens = 0
+                mock_agent.session_total_tokens = 0
+                mock_create.return_value = mock_agent
+
+                response = await cli.post("/v1/runs", json={"input": "生成报告"})
+                run_id = (await response.json())["run_id"]
+                events_response = await cli.get(f"/v1/runs/{run_id}/events")
+                body = await events_response.text()
+                status = await (await cli.get(f"/v1/runs/{run_id}")).json()
+
+                assert body.index("artifact.created") < body.index("run.completed")
+                assert artifact["id"] in body
+                assert status["artifacts"][0]["id"] == artifact["id"]
 
 
 

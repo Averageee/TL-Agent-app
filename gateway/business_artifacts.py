@@ -1,11 +1,17 @@
-"""User-scoped downloadable artifacts created by TL-Agent business tools."""
+"""User-scoped downloadable files and safe previews created by TL-Agent tools."""
 
 from __future__ import annotations
 
+import csv
 import json
+import mimetypes
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import uuid
+import zipfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
@@ -18,6 +24,23 @@ _ARTIFACT_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 _MAX_COLUMNS = 100
 _MAX_ROWS = 10_000
 _MAX_CELL_LENGTH = 32_000
+_MAX_ARTIFACT_BYTES = 200 * 1024 * 1024
+_MAX_TEXT_PREVIEW = 8_000
+_MAX_PREVIEW_ROWS = 12
+_MAX_PREVIEW_COLUMNS = 8
+_MAX_ARCHIVE_ENTRIES = 200
+_CARD_LIMIT = 6
+
+_MIME_BY_EXTENSION = {
+    ".csv": "text/csv",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".json": "application/json",
+    ".md": "text/markdown",
+    ".pdf": "application/pdf",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".zip": "application/zip",
+}
 
 
 def _root() -> Path:
@@ -27,19 +50,24 @@ def _root() -> Path:
 def _owner_root(owner: str) -> Path:
     if not _OWNER_RE.fullmatch(str(owner or "")):
         raise ValueError("invalid artifact owner")
-    path = _root() / owner
+    root = _root()
+    path = root / owner
     path.mkdir(parents=True, exist_ok=True)
     try:
-        os.chmod(_root(), 0o700)
+        os.chmod(root, 0o700)
         os.chmod(path, 0o700)
     except OSError:
         pass
     return path
 
 
-def _filename(value: str) -> str:
+def _safe_filename(value: str, default: str = "file") -> str:
     cleaned = re.sub(r"[\\/:*?\"<>|\x00-\x1f]", "_", str(value or "").strip())
-    cleaned = cleaned.strip(" .")[:100] or "business-data"
+    return cleaned.strip(" .")[:140] or default
+
+
+def _xlsx_filename(value: str) -> str:
+    cleaned = _safe_filename(value, "business-data")
     return cleaned if cleaned.lower().endswith(".xlsx") else f"{cleaned}.xlsx"
 
 
@@ -52,6 +80,14 @@ def _cell_value(value: Any) -> Any:
     if text.startswith(("=", "+", "-", "@")):
         text = f"'{text}"
     return text[:_MAX_CELL_LENGTH]
+
+
+def _preview_text(value: Any, limit: int = 240) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list, tuple)):
+        value = json.dumps(value, ensure_ascii=False)
+    return str(value)[:limit]
 
 
 def _normalize_columns(columns: Iterable[Any]) -> List[Dict[str, str]]:
@@ -72,6 +108,254 @@ def _normalize_columns(columns: Iterable[Any]) -> List[Dict[str, str]]:
     return normalized
 
 
+def _mime_for(filename: str) -> str:
+    extension = Path(filename).suffix.lower()
+    return _MIME_BY_EXTENSION.get(extension) or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+
+
+def _chmod_file(path: Path) -> None:
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _write_manifest(owner_root: Path, artifact_id: str, manifest: Dict[str, Any]) -> None:
+    path = owner_root / f"{artifact_id}.json"
+    temp_path = owner_root / f".{artifact_id}.json.tmp"
+    temp_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    temp_path.replace(path)
+    _chmod_file(path)
+
+
+def _spreadsheet_preview(path: Path, extension: str) -> Dict[str, Any]:
+    rows: List[List[str]] = []
+    total_rows = 0
+    total_columns = 0
+    if extension == ".xlsx":
+        from openpyxl import load_workbook
+
+        workbook = load_workbook(path, read_only=True, data_only=True)
+        try:
+            worksheet = workbook.active
+            total_rows = int(worksheet.max_row or 0)
+            total_columns = int(worksheet.max_column or 0)
+            for row in worksheet.iter_rows(
+                min_row=1,
+                max_row=min(total_rows, _MAX_PREVIEW_ROWS),
+                max_col=min(total_columns, _MAX_PREVIEW_COLUMNS),
+                values_only=True,
+            ):
+                rows.append([_preview_text(value) for value in row])
+        finally:
+            workbook.close()
+    else:
+        with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
+            reader = csv.reader(handle)
+            for row in reader:
+                total_rows += 1
+                total_columns = max(total_columns, len(row))
+                if len(rows) < _MAX_PREVIEW_ROWS:
+                    rows.append([_preview_text(value) for value in row[:_MAX_PREVIEW_COLUMNS]])
+    return {
+        "kind": "table",
+        "rows": rows,
+        "row_count": max(0, total_rows - 1),
+        "column_count": total_columns,
+    }
+
+
+def _text_preview(path: Path, extension: str) -> Dict[str, Any]:
+    text = path.read_text(encoding="utf-8", errors="replace")[:_MAX_TEXT_PREVIEW]
+    if extension == ".json":
+        try:
+            text = json.dumps(json.loads(text), ensure_ascii=False, indent=2)[:_MAX_TEXT_PREVIEW]
+        except json.JSONDecodeError:
+            pass
+    return {"kind": "text", "text": text, "truncated": path.stat().st_size > len(text.encode("utf-8"))}
+
+
+def _archive_preview(path: Path) -> Dict[str, Any]:
+    entries = []
+    total_bytes = 0
+    with zipfile.ZipFile(path) as archive:
+        all_entries = archive.infolist()
+        for item in all_entries[:_MAX_ARCHIVE_ENTRIES]:
+            total_bytes += max(0, int(item.file_size or 0))
+            entries.append({
+                "name": _safe_filename(item.filename.replace("\\", "/"), "file")[:240],
+                "bytes": max(0, int(item.file_size or 0)),
+                "directory": item.is_dir(),
+                "encrypted": bool(item.flag_bits & 0x1),
+            })
+        if len(all_entries) > _MAX_ARCHIVE_ENTRIES:
+            total_bytes += sum(max(0, int(item.file_size or 0)) for item in all_entries[_MAX_ARCHIVE_ENTRIES:])
+    return {
+        "kind": "archive-list",
+        "entries": entries,
+        "file_count": sum(1 for item in all_entries if not item.is_dir()),
+        "uncompressed_bytes": total_bytes,
+        "truncated": len(all_entries) > _MAX_ARCHIVE_ENTRIES,
+    }
+
+
+def _pdf_page_count(path: Path) -> int:
+    try:
+        from pypdf import PdfReader
+
+        return len(PdfReader(str(path)).pages)
+    except Exception:
+        return 0
+
+
+def _convert_office_preview(path: Path, owner_root: Path, artifact_id: str) -> Dict[str, Any]:
+    executable = shutil.which("libreoffice") or shutil.which("soffice")
+    if not executable:
+        return {"kind": "none", "available": False}
+    preview_path = owner_root / f"{artifact_id}.preview.pdf"
+    with tempfile.TemporaryDirectory(prefix="tl-agent-office-") as temp_dir:
+        profile = Path(temp_dir) / "profile"
+        output_dir = Path(temp_dir) / "output"
+        output_dir.mkdir()
+        command = [
+            executable,
+            "--headless",
+            "--nologo",
+            "--nodefault",
+            "--nofirststartwizard",
+            f"-env:UserInstallation={profile.resolve().as_uri()}",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+            str(output_dir),
+            str(path),
+        ]
+        try:
+            subprocess.run(
+                command,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=45,
+            )
+            converted = output_dir / f"{path.stem}.pdf"
+            if not converted.is_file() or converted.stat().st_size <= 0:
+                return {"kind": "none", "available": False}
+            converted.replace(preview_path)
+            _chmod_file(preview_path)
+        except (OSError, subprocess.SubprocessError):
+            return {"kind": "none", "available": False}
+    return {
+        "kind": "pdf",
+        "available": True,
+        "mime": "application/pdf",
+        "preview_file": preview_path.name,
+        "page_count": _pdf_page_count(preview_path),
+    }
+
+
+def _build_preview(path: Path, owner_root: Path, artifact_id: str) -> Dict[str, Any]:
+    extension = path.suffix.lower()
+    try:
+        if extension in {".xlsx", ".csv"}:
+            return _spreadsheet_preview(path, extension)
+        if extension in {".txt", ".md", ".log", ".json"}:
+            return _text_preview(path, extension)
+        if extension == ".zip":
+            return _archive_preview(path)
+        if extension in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+            return {"kind": "image", "available": True, "mime": _mime_for(path.name)}
+        if extension == ".pdf":
+            return {"kind": "pdf", "available": True, "mime": "application/pdf", "page_count": _pdf_page_count(path)}
+        if extension in {".docx", ".pptx"}:
+            return _convert_office_preview(path, owner_root, artifact_id)
+    except (OSError, ValueError, ImportError, zipfile.BadZipFile):
+        pass
+    return {"kind": "none", "available": False}
+
+
+def public_artifact(artifact: Dict[str, Any]) -> Dict[str, Any]:
+    artifact_id = str(artifact.get("id") or "")
+    preview = dict(artifact.get("preview") or {})
+    preview.pop("preview_file", None)
+    if preview.get("kind") in {"image", "pdf"} and preview.get("available"):
+        preview["url"] = f"/api/artifacts/{artifact_id}/preview"
+    return {
+        key: value
+        for key, value in {
+            "schema_version": int(artifact.get("schema_version") or 1),
+            "id": artifact_id,
+            "session_id": str(artifact.get("session_id") or ""),
+            "filename": str(artifact.get("filename") or "file"),
+            "extension": str(artifact.get("extension") or Path(str(artifact.get("filename") or "")).suffix.lstrip(".")).lower(),
+            "mime": str(artifact.get("mime") or "application/octet-stream"),
+            "bytes": max(0, int(artifact.get("bytes") or 0)),
+            "created_at": str(artifact.get("created_at") or ""),
+            "row_count": artifact.get("row_count"),
+            "column_count": artifact.get("column_count"),
+            "page_count": artifact.get("page_count") or preview.get("page_count"),
+            "file_count": artifact.get("file_count") or preview.get("file_count"),
+            "download_url": f"/api/artifacts/{artifact_id}/download",
+            "preview": preview,
+        }.items()
+        if value is not None
+    }
+
+
+def register_file(
+    owner: str,
+    source_path: str | Path,
+    *,
+    filename: str = "",
+    session_id: str = "",
+    extra: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
+    """Copy one generated file into the owner-scoped artifact store."""
+    source = Path(source_path)
+    if not source.is_file():
+        raise ValueError("artifact source does not exist")
+    size = source.stat().st_size
+    if size <= 0 or size > _MAX_ARTIFACT_BYTES:
+        raise ValueError("artifact size is outside the allowed range")
+
+    safe_name = _safe_filename(filename or source.name)
+    extension = Path(safe_name).suffix.lower()
+    if not extension:
+        extension = source.suffix.lower()
+        safe_name = f"{safe_name}{extension}"
+    if not re.fullmatch(r"\.[a-z0-9]{1,12}", extension):
+        raise ValueError("artifact extension is invalid")
+
+    artifact_id = uuid.uuid4().hex
+    owner_root = _owner_root(owner)
+    output_path = owner_root / f"{artifact_id}{extension}"
+    temp_path = owner_root / f".{artifact_id}{extension}.tmp"
+    shutil.copyfile(source, temp_path)
+    temp_path.replace(output_path)
+    _chmod_file(output_path)
+
+    preview = _build_preview(output_path, owner_root, artifact_id)
+    manifest = {
+        "schema_version": 1,
+        "id": artifact_id,
+        "owner": owner,
+        "session_id": str(session_id or "")[:128],
+        "filename": safe_name,
+        "extension": extension.lstrip("."),
+        "mime": _mime_for(safe_name),
+        "bytes": output_path.stat().st_size,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "preview": preview,
+    }
+    for key, value in dict(extra or {}).items():
+        if key in {"row_count", "column_count", "page_count", "file_count"}:
+            manifest[key] = max(0, int(value or 0))
+    _write_manifest(owner_root, artifact_id, manifest)
+    public = public_artifact(manifest)
+    public["markdown_link"] = f"[下载 {safe_name}]({public['download_url']})"
+    return public
+
+
 def create_xlsx(
     owner: str,
     title: str,
@@ -80,7 +364,7 @@ def create_xlsx(
     *,
     session_id: str = "",
 ) -> Dict[str, Any]:
-    """Create a styled XLSX and return its owner-scoped download metadata."""
+    """Create a styled XLSX and register it as a generic artifact."""
     try:
         from openpyxl import Workbook
         from openpyxl.styles import Alignment, Font, PatternFill
@@ -90,65 +374,38 @@ def create_xlsx(
 
     normalized_columns = _normalize_columns(columns)
     normalized_rows = [row for row in list(rows or [])[:_MAX_ROWS] if isinstance(row, dict)]
-    artifact_id = uuid.uuid4().hex
-    filename = _filename(title)
-    owner_root = _owner_root(owner)
-    output_path = owner_root / f"{artifact_id}.xlsx"
-    manifest_path = owner_root / f"{artifact_id}.json"
-    temp_path = owner_root / f".{artifact_id}.xlsx.tmp"
+    filename = _xlsx_filename(title)
+    with tempfile.TemporaryDirectory(prefix="tl-agent-xlsx-") as temp_dir:
+        output_path = Path(temp_dir) / filename
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.title = re.sub(r"[\\/*?:\[\]]", "_", Path(filename).stem)[:31] or "Data"
+        worksheet.append([item["label"] for item in normalized_columns])
+        for row in normalized_rows:
+            worksheet.append([_cell_value(row.get(item["key"])) for item in normalized_columns])
 
-    workbook = Workbook()
-    worksheet = workbook.active
-    worksheet.title = re.sub(r"[\\/*?:\[\]]", "_", Path(filename).stem)[:31] or "Data"
-    worksheet.append([item["label"] for item in normalized_columns])
-    for row in normalized_rows:
-        worksheet.append([_cell_value(row.get(item["key"])) for item in normalized_columns])
-
-    header_fill = PatternFill("solid", fgColor="DCEAF7")
-    for cell in worksheet[1]:
-        cell.fill = header_fill
-        cell.font = Font(bold=True, color="17324D")
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-    worksheet.freeze_panes = "A2"
-    worksheet.auto_filter.ref = worksheet.dimensions
-    for index, item in enumerate(normalized_columns, start=1):
-        values = [item["label"]]
-        values.extend(str(row.get(item["key"], "")) for row in normalized_rows[:500])
-        worksheet.column_dimensions[get_column_letter(index)].width = min(
-            42, max(10, max((len(value) for value in values), default=10) + 2)
+        header_fill = PatternFill("solid", fgColor="DCEAF7")
+        for cell in worksheet[1]:
+            cell.fill = header_fill
+            cell.font = Font(bold=True, color="17324D")
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+        worksheet.freeze_panes = "A2"
+        worksheet.auto_filter.ref = worksheet.dimensions
+        for index, item in enumerate(normalized_columns, start=1):
+            values = [item["label"]]
+            values.extend(str(row.get(item["key"], "")) for row in normalized_rows[:500])
+            worksheet.column_dimensions[get_column_letter(index)].width = min(
+                42, max(10, max((len(value) for value in values), default=10) + 2)
+            )
+        workbook.save(output_path)
+        workbook.close()
+        return register_file(
+            owner,
+            output_path,
+            filename=filename,
+            session_id=session_id,
+            extra={"row_count": len(normalized_rows), "column_count": len(normalized_columns)},
         )
-
-    workbook.save(temp_path)
-    temp_path.replace(output_path)
-    try:
-        os.chmod(output_path, 0o600)
-    except OSError:
-        pass
-
-    manifest = {
-        "id": artifact_id,
-        "owner": owner,
-        "session_id": str(session_id or "")[:128],
-        "filename": filename,
-        "mime": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "bytes": output_path.stat().st_size,
-        "row_count": len(normalized_rows),
-        "column_count": len(normalized_columns),
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    manifest_tmp = manifest_path.with_suffix(".json.tmp")
-    manifest_tmp.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-    manifest_tmp.replace(manifest_path)
-    try:
-        os.chmod(manifest_path, 0o600)
-    except OSError:
-        pass
-
-    return {
-        **manifest,
-        "download_url": f"/api/business-artifacts/{artifact_id}/download",
-        "markdown_link": f"[下载 {filename}](/api/business-artifacts/{artifact_id}/download)",
-    }
 
 
 def get_artifact(owner: str, artifact_id: str) -> Dict[str, Any] | None:
@@ -158,14 +415,100 @@ def get_artifact(owner: str, artifact_id: str) -> Dict[str, Any] | None:
     try:
         owner_root = _owner_root(owner).resolve()
         manifest_path = (owner_root / f"{artifact_id}.json").resolve()
-        output_path = (owner_root / f"{artifact_id}.xlsx").resolve()
         manifest_path.relative_to(owner_root)
-        output_path.relative_to(owner_root)
-        if not manifest_path.is_file() or not output_path.is_file():
+        if not manifest_path.is_file():
             return None
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if not isinstance(manifest, dict) or manifest.get("owner") != owner:
             return None
-        return {**manifest, "path": output_path}
+        extension = str(manifest.get("extension") or Path(str(manifest.get("filename") or "")).suffix.lstrip(".")).lower()
+        if not re.fullmatch(r"[a-z0-9]{1,12}", extension):
+            return None
+        output_path = (owner_root / f"{artifact_id}.{extension}").resolve()
+        output_path.relative_to(owner_root)
+        if not output_path.is_file():
+            return None
+        preview_file = str((manifest.get("preview") or {}).get("preview_file") or "")
+        preview_path = None
+        if preview_file:
+            preview_path = (owner_root / preview_file).resolve()
+            preview_path.relative_to(owner_root)
+            if not preview_path.is_file():
+                preview_path = None
+        return {**manifest, "path": output_path, "preview_path": preview_path}
     except (OSError, ValueError, json.JSONDecodeError):
         return None
+
+
+def bundle_artifacts(
+    owner: str,
+    artifacts: Iterable[Dict[str, Any]],
+    *,
+    title: str = "任务文件",
+    session_id: str = "",
+) -> Dict[str, Any]:
+    """Bundle owned artifacts into one ZIP with a UTF-8 file manifest."""
+    owned = []
+    seen = set()
+    for item in artifacts:
+        artifact_id = str((item or {}).get("id") or "")
+        if artifact_id in seen:
+            continue
+        artifact = get_artifact(owner, artifact_id)
+        if artifact is not None:
+            seen.add(artifact_id)
+            owned.append(artifact)
+    if not owned:
+        raise ValueError("no owned artifacts to bundle")
+
+    filename = _safe_filename(title, "任务文件")
+    if not filename.lower().endswith(".zip"):
+        filename = f"{filename}.zip"
+    with tempfile.TemporaryDirectory(prefix="tl-agent-bundle-") as temp_dir:
+        zip_path = Path(temp_dir) / filename
+        used_names = set()
+        manifest_lines = ["TL-Agent 文件清单", ""]
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for item in owned:
+                original_name = _safe_filename(str(item.get("filename") or "file"))
+                candidate = original_name
+                index = 2
+                while candidate.lower() in used_names:
+                    suffix = Path(original_name).suffix
+                    candidate = f"{Path(original_name).stem}-{index}{suffix}"
+                    index += 1
+                used_names.add(candidate.lower())
+                archive.write(item["path"], arcname=candidate)
+                manifest_lines.append(f"{candidate}\t{int(item.get('bytes') or 0)} bytes")
+            archive.writestr("文件清单.txt", "\n".join(manifest_lines).encode("utf-8"))
+        return register_file(
+            owner,
+            zip_path,
+            filename=filename,
+            session_id=session_id,
+            extra={"file_count": len(owned)},
+        )
+
+
+def finalize_artifacts(
+    owner: str,
+    artifacts: Iterable[Dict[str, Any]],
+    *,
+    title: str = "任务文件",
+    session_id: str = "",
+) -> List[Dict[str, Any]]:
+    """Return up to six cards, or one ZIP card when a run produced more."""
+    valid = []
+    seen = set()
+    for item in artifacts:
+        artifact_id = str((item or {}).get("id") or "")
+        if artifact_id in seen:
+            continue
+        owned = get_artifact(owner, artifact_id)
+        if owned is None:
+            continue
+        seen.add(artifact_id)
+        valid.append(public_artifact(owned))
+    if len(valid) <= _CARD_LIMIT:
+        return valid
+    return [bundle_artifacts(owner, valid, title=title, session_id=session_id)]
