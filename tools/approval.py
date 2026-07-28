@@ -9,6 +9,7 @@ This module is the single source of truth for the dangerous command system:
 """
 
 import contextvars
+import hashlib
 import logging
 import os
 import re
@@ -16,6 +17,7 @@ import sys
 import threading
 import time
 import unicodedata
+import uuid
 from typing import Optional
 from hermes_cli.config import cfg_get
 
@@ -674,6 +676,7 @@ _lock = threading.Lock()
 _pending: dict[str, dict] = {}
 _session_approved: dict[str, set] = {}
 _session_yolo: set[str] = set()
+_session_denied_tools: dict[str, set[str]] = {}
 _permanent_approved: set = set()
 
 # =========================================================================
@@ -687,10 +690,11 @@ _permanent_approved: set = set()
 
 class _ApprovalEntry:
     """One pending dangerous-command approval inside a gateway session."""
-    __slots__ = ("event", "data", "result")
+    __slots__ = ("event", "ack_event", "data", "result")
 
     def __init__(self, data: dict):
         self.event = threading.Event()
+        self.ack_event = threading.Event()
         self.data = data          # command, description, pattern_keys, …
         self.result: Optional[str] = None  # "once"|"session"|"always"|"deny"
 
@@ -719,6 +723,7 @@ def unregister_gateway_notify(session_key: str) -> None:
     """
     with _lock:
         _gateway_notify_cbs.pop(session_key, None)
+        _session_denied_tools.pop(session_key, None)
         entries = _gateway_queues.pop(session_key, [])
     for entry in entries:
         entry.event.set()
@@ -749,8 +754,24 @@ def resolve_gateway_approval(session_key: str, choice: str,
 
     for entry in targets:
         entry.result = choice
+        if choice == "deny" and entry.data.get("pattern_key") == "execute_code":
+            with _lock:
+                _session_denied_tools.setdefault(session_key, set()).add("execute_code")
         entry.event.set()
     return len(targets)
+
+
+def acknowledge_gateway_approval(session_key: str, approval_id: str) -> bool:
+    """Confirm that an interactive client received one approval request."""
+    if not approval_id:
+        return False
+    with _lock:
+        queue = list(_gateway_queues.get(session_key) or [])
+    for entry in queue:
+        if str(entry.data.get("approval_id") or "") == approval_id:
+            entry.ack_event.set()
+            return True
+    return False
 
 
 def has_blocking_approval(session_key: str) -> bool:
@@ -793,6 +814,7 @@ def clear_session(session_key: str) -> None:
         return
     with _lock:
         _session_approved.pop(session_key, None)
+        _session_denied_tools.pop(session_key, None)
         _session_yolo.discard(session_key)
         _pending.pop(session_key, None)
         entries = _gateway_queues.pop(session_key, [])
@@ -1250,6 +1272,15 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
     primary_key = approval_data.get("pattern_key", "")
     all_keys = approval_data.get("pattern_keys", [primary_key])
 
+    timeout = _get_approval_config().get("gateway_timeout", 60)
+    try:
+        timeout = int(timeout)
+    except (ValueError, TypeError):
+        timeout = 60
+    approval_data.setdefault("approval_id", uuid.uuid4().hex)
+    approval_data.setdefault("created_at", time.time())
+    approval_data.setdefault("expires_at", time.time() + max(timeout, 0))
+
     entry = _ApprovalEntry(approval_data)
     with _lock:
         _gateway_queues.setdefault(session_key, []).append(entry)
@@ -1276,22 +1307,47 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
 
     # Notify the user (bridges sync agent thread → async gateway)
     try:
-        notify_cb(approval_data)
+        notify_result = notify_cb(approval_data)
     except Exception as exc:
         logger.warning("Gateway approval notify failed: %s", exc)
         _drop_entry()
         return {"resolved": False, "choice": None, "notify_failed": True}
 
-    # Block until the user responds or timeout (default 5 min). Poll in short
+    require_ack = notify_result is True or (
+        isinstance(notify_result, dict) and notify_result.get("require_ack") is True
+    )
+    if require_ack:
+        ack_timeout = _get_approval_config().get("gateway_ack_timeout", 5)
+        try:
+            ack_timeout = max(0.0, float(ack_timeout))
+        except (ValueError, TypeError):
+            ack_timeout = 5.0
+        ack_deadline = time.monotonic() + ack_timeout
+        while not entry.ack_event.is_set() and not entry.event.is_set():
+            remaining = ack_deadline - time.monotonic()
+            if remaining <= 0:
+                _drop_entry()
+                _fire_approval_hook(
+                    "post_approval_response",
+                    command=command,
+                    description=description,
+                    pattern_key=primary_key,
+                    pattern_keys=list(all_keys),
+                    session_key=session_key,
+                    surface=surface,
+                    choice="delivery_unconfirmed",
+                )
+                return {
+                    "resolved": False,
+                    "choice": None,
+                    "delivery_unconfirmed": True,
+                }
+            entry.ack_event.wait(timeout=min(0.25, remaining))
+
+    # Block until the user responds or timeout. Poll in short
     # slices so we can fire activity heartbeats every ~10s to the agent's
     # inactivity tracker — otherwise the gateway watchdog kills the agent
     # while the user is still responding. Mirrors _wait_for_process() cadence.
-    timeout = _get_approval_config().get("gateway_timeout", 300)
-    try:
-        timeout = int(timeout)
-    except (ValueError, TypeError):
-        timeout = 300
-
     try:
         from tools.environments.base import touch_activity_if_due
     except Exception:  # pragma: no cover
@@ -1695,6 +1751,20 @@ def check_execute_code_guard(code: str, env_type: str) -> dict:
         return {"approved": True, "message": None}
 
     session_key = get_current_session_key()
+    with _lock:
+        execute_code_already_denied = pattern_key in _session_denied_tools.get(session_key, set())
+    if execute_code_already_denied:
+        return {
+            "approved": False,
+            "message": (
+                "BLOCKED: execute_code was already denied or could not be delivered "
+                "for this run. Do NOT retry or attempt the same outcome via another tool."
+            ),
+            "pattern_key": pattern_key,
+            "description": description,
+            "outcome": "previously_denied",
+            "user_consent": False,
+        }
     # Built only now (past the early-return gates) so the common non-approval
     # paths don't pay to copy a potentially-large script into this string.
     command = f"execute_code <<'PY'\n{code}\nPY"
@@ -1716,6 +1786,8 @@ def check_execute_code_guard(code: str, env_type: str) -> dict:
             return {"approved": True, "message": None,
                     "smart_approved": True, "description": description}
         if verdict == "deny":
+            with _lock:
+                _session_denied_tools.setdefault(session_key, set()).add(pattern_key)
             return {
                 "approved": False,
                 "message": ("BLOCKED by smart approval: execute_code script "
@@ -1757,6 +1829,7 @@ def check_execute_code_guard(code: str, env_type: str) -> dict:
 
     approval_data = {
         "command": command,
+        "tool": "execute_code",
         "pattern_key": pattern_key,
         "pattern_keys": [pattern_key],
         "description": description,
@@ -1765,6 +1838,8 @@ def check_execute_code_guard(code: str, env_type: str) -> dict:
         session_key, notify_cb, approval_data, surface="gateway"
     )
     if decision.get("notify_failed"):
+        with _lock:
+            _session_denied_tools.setdefault(session_key, set()).add(pattern_key)
         return {
             "approved": False,
             "message": ("BLOCKED: Failed to send execute_code approval request "
@@ -1779,7 +1854,16 @@ def check_execute_code_guard(code: str, env_type: str) -> dict:
     choice = decision["choice"]
 
     if not resolved or choice is None or choice == "deny":
-        reason = "timed out without user response" if not resolved else "denied by user"
+        with _lock:
+            _session_denied_tools.setdefault(session_key, set()).add(pattern_key)
+        delivery_unconfirmed = decision.get("delivery_unconfirmed") is True
+        reason = (
+            "could not be confirmed as delivered to the user"
+            if delivery_unconfirmed else
+            "timed out without user response"
+            if not resolved else
+            "denied by user"
+        )
         addendum = " Silence is not consent." if not resolved else ""
         return {
             "approved": False,
@@ -1791,7 +1875,11 @@ def check_execute_code_guard(code: str, env_type: str) -> dict:
             ),
             "pattern_key": pattern_key,
             "description": description,
-            "outcome": "timeout" if not resolved else "denied",
+            "outcome": (
+                "delivery_unconfirmed" if delivery_unconfirmed else
+                "timeout" if not resolved else
+                "denied"
+            ),
             "user_consent": False,
         }
 
@@ -1806,6 +1894,99 @@ def check_execute_code_guard(code: str, env_type: str) -> dict:
 
     return {"approved": True, "message": None,
             "user_approved": True, "description": description}
+
+
+def check_read_file_guard(resolved_path: str) -> dict:
+    """Require API-server approval before reading outside the user's workspace."""
+    if _get_session_platform() != "api_server":
+        return {"approved": True, "message": None}
+    try:
+        from tools.user_isolation import resolve_runtime_user
+
+        runtime_user = resolve_runtime_user()
+    except Exception:
+        runtime_user = None
+    target = os.path.realpath(str(resolved_path or ""))
+    if runtime_user is not None:
+        try:
+            workspace = os.path.realpath(str(runtime_user.workspace))
+            if os.path.commonpath((target, workspace)) == workspace:
+                return {"approved": True, "message": None}
+        except (OSError, ValueError):
+            pass
+
+    approval_mode = _get_approval_mode()
+    if _YOLO_MODE_FROZEN or is_current_session_yolo_enabled() or approval_mode == "off":
+        return {"approved": True, "message": None}
+
+    session_key = get_current_session_key()
+    digest = hashlib.sha256(target.encode("utf-8", errors="replace")).hexdigest()[:20]
+    pattern_key = f"read_file:{digest}"
+    if is_approved(session_key, pattern_key):
+        return {"approved": True, "message": None}
+
+    with _lock:
+        notify_cb = _gateway_notify_cbs.get(session_key)
+    description = f"Read a server file outside your personal workspace: {target}"
+    if notify_cb is None:
+        return {
+            "approved": False,
+            "message": (
+                "BLOCKED: Server-file read requires user approval, but no approval "
+                "channel is available. Do NOT retry through execute_code or terminal."
+            ),
+            "pattern_key": pattern_key,
+            "description": description,
+            "outcome": "notify_failed",
+            "user_consent": False,
+        }
+
+    decision = _await_gateway_decision(
+        session_key,
+        notify_cb,
+        {
+            "command": f"read_file {target}",
+            "tool": "read_file",
+            "pattern_key": pattern_key,
+            "pattern_keys": [pattern_key],
+            "description": description,
+            "allow_permanent": False,
+        },
+        surface="gateway",
+    )
+    resolved = decision.get("resolved") is True
+    choice = decision.get("choice")
+    if not resolved or choice is None or choice == "deny":
+        delivery_unconfirmed = decision.get("delivery_unconfirmed") is True
+        reason = (
+            "could not be confirmed as delivered to the user"
+            if delivery_unconfirmed else
+            "timed out without user response"
+            if not resolved else
+            "was denied by the user"
+        )
+        return {
+            "approved": False,
+            "message": (
+                f"BLOCKED: Server-file read {reason}. The user has NOT consented. "
+                "Do NOT retry through execute_code, terminal, or another path."
+            ),
+            "pattern_key": pattern_key,
+            "description": description,
+            "outcome": (
+                "delivery_unconfirmed" if delivery_unconfirmed else
+                "timeout" if not resolved else "denied"
+            ),
+            "user_consent": False,
+        }
+    if choice in {"session", "always"}:
+        approve_session(session_key, pattern_key)
+    return {
+        "approved": True,
+        "message": None,
+        "user_approved": True,
+        "description": description,
+    }
 
 
 # Load permanent allowlist from config on module import

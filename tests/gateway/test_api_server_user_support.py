@@ -549,9 +549,29 @@ async def test_business_workflow_candidate_recovers_from_exploration_failure(ada
     )
     recovered = adapter._run_statuses[run_id]["business_workflow_candidate"]
     assert recovered["eligible"] is True
+
+
     assert recovered["suggested_name"] == "A水厂水位查询"
     assert recovered["expires_at"] > recovered["captured_at"]
     assert adapter._run_statuses[run_id]["business_workflow_failed_systems"] == []
+
+
+@pytest.mark.asyncio
+async def test_read_file_completion_clears_matching_pending_approval(adapter):
+    run_id = "run-read-file-approval"
+    adapter._run_statuses[run_id] = {
+        "run_id": run_id,
+        "status": "waiting_for_approval",
+        "owner": "u1001",
+        "pending_approval": {"tool": "read_file", "approval_id": "approval-read"},
+    }
+    callback = adapter._make_run_event_callback(run_id, asyncio.get_running_loop())
+
+    callback("tool.completed", tool_name="read_file", result='{"content":"ok"}', is_error=False)
+
+    status = adapter._run_statuses[run_id]
+    assert status["status"] == "running"
+    assert status["pending_approval"] is None
 
 
 def test_business_workflow_candidates_are_capped_per_user(adapter):

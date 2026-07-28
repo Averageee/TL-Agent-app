@@ -72,6 +72,7 @@ def _clear_approval_state():
     mod._gateway_queues.clear()
     mod._gateway_notify_cbs.clear()
     mod._session_approved.clear()
+    mod._session_denied_tools.clear()
     mod._permanent_approved.clear()
     mod._pending.clear()
 
@@ -188,6 +189,109 @@ class TestBlockingGatewayApproval:
         assert e1.result == "deny"
         assert e2.result == "deny"
         assert session_key not in _gateway_queues
+
+    def test_acknowledged_request_continues_waiting_for_user_choice(self):
+        from tools.approval import (
+            _await_gateway_decision,
+            acknowledge_gateway_approval,
+            resolve_gateway_approval,
+        )
+
+        session_key = "test-ack"
+        notified = []
+        result_holder = [None]
+
+        def run_wait():
+            with patch(
+                "tools.approval._get_approval_config",
+                return_value={"gateway_timeout": 2, "gateway_ack_timeout": 0.5},
+            ):
+                result_holder[0] = _await_gateway_decision(
+                    session_key,
+                    lambda data: notified.append(dict(data)) or True,
+                    {
+                        "command": "execute_code",
+                        "pattern_key": "execute_code",
+                        "pattern_keys": ["execute_code"],
+                        "description": "test",
+                    },
+                )
+
+        thread = threading.Thread(target=run_wait)
+        thread.start()
+        for _ in range(50):
+            if notified:
+                break
+            time.sleep(0.01)
+
+        assert acknowledge_gateway_approval(session_key, notified[0]["approval_id"]) is True
+        time.sleep(0.05)
+        assert thread.is_alive()
+        assert resolve_gateway_approval(session_key, "once") == 1
+        thread.join(timeout=2)
+        assert result_holder[0] == {"resolved": True, "choice": "once"}
+
+    def test_unacknowledged_request_fails_fast(self):
+        from tools.approval import _await_gateway_decision
+
+        with patch(
+            "tools.approval._get_approval_config",
+            return_value={"gateway_timeout": 2, "gateway_ack_timeout": 0.05},
+        ):
+            result = _await_gateway_decision(
+                "test-no-ack",
+                lambda _data: True,
+                {
+                    "command": "execute_code",
+                    "pattern_key": "execute_code",
+                    "pattern_keys": ["execute_code"],
+                    "description": "test",
+                },
+            )
+
+        assert result == {
+            "resolved": False,
+            "choice": None,
+            "delivery_unconfirmed": True,
+        }
+
+    def test_execute_code_deny_prevents_retry_in_same_run(self):
+        from tools.approval import (
+            check_execute_code_guard,
+            register_gateway_notify,
+            reset_current_session_key,
+            resolve_gateway_approval,
+            set_current_session_key,
+            unregister_gateway_notify,
+        )
+
+        session_key = "test-execute-deny"
+        notified = []
+        results = []
+        register_gateway_notify(session_key, lambda data: notified.append(dict(data)))
+
+        def run_checks():
+            token = set_current_session_key(session_key)
+            try:
+                with patch("tools.approval._is_gateway_approval_context", return_value=True):
+                    results.append(check_execute_code_guard("print('first')", "local"))
+                    results.append(check_execute_code_guard("print('second')", "local"))
+            finally:
+                reset_current_session_key(token)
+
+        thread = threading.Thread(target=run_checks)
+        thread.start()
+        for _ in range(100):
+            if notified:
+                break
+            time.sleep(0.01)
+        assert resolve_gateway_approval(session_key, "deny") == 1
+        thread.join(timeout=2)
+
+        assert len(notified) == 1
+        assert results[0]["outcome"] == "denied"
+        assert results[1]["outcome"] == "previously_denied"
+        unregister_gateway_notify(session_key)
 
 
 # ------------------------------------------------------------------

@@ -1,5 +1,17 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-28：文件生成与审批等待优化（✅ 已部署）
+
+- 部署后发现生产 `api_server` 显式工具白名单过滤了归属通用 `file` 的 `artifact_create`；已新增独立 `artifacts` 工具集，并在所有网页 Run 完成平台/专家工具链收窄后强制保留，最终模型 Schema 探针确认可见。
+- 工具可见性修复专项测试 `15 passed`，仅同步后端源码和测试；gateway 按独立修复任务重启一次，最终 PID `983561`、错误计数 0，nginx 与前端资源未修改。
+- 新增受控 `artifact_create`，普通 XLSX、CSV、DOCX、PPTX、PDF、TXT、Markdown 和 JSON 直接写入当前工号 artifact 目录，不再通过 `execute_code` 或自行选择 `/root`。
+- Web Run 持久化完整 `pending_approval`，新增浏览器 ACK；SSE 丢失时由状态轮询恢复弹窗，5 秒未 ACK 快速失败，用户响应最长等待由 300 秒降为 60 秒。
+- `execute_code` 被拒绝、超时、通知失败或未确认送达后，同一 Run 立即禁止重试；审批作用域改为 Run 级，避免并发或后续会话互相影响。
+- 生产安装 `python-pptx==1.0.2`；后端 `py_compile` 和专项测试通过（`8 passed, 2 warnings`），前端唯一一次构建通过（621 个模块）。
+- `.hermes/config.yaml` 修改前备份到 `/usr/local/lib/agent-deploy/backups/file-generation-approval-latency-20260728-142509`，目录/文件权限为 0700/0600；未修改其他凭据、运行数据、nginx 或 systemd 配置。
+- 前后端源码和前端哈希资源已部署，gateway 本轮重启一次，nginx 未 reload。最终两服务 active，gateway PID `971662`，首页/health/auth 为 200/200/401，新资源 200 且 MIME 正确，重启后错误计数 0，生产浏览器登录页控制台无错误。
+- 详见 `docs/releases/2026-07-28-文件生成与审批等待优化-v1.zh-CN.md` 与前端同日 release。
+
 ## 2026-07-28：回答文件卡片、统一预览与结构化事件（✅ 已部署）
 
 - 回答文件改用结构化 `artifact.created` 协议，实时 SSE、完成事件、状态轮询、历史会话和自动化结果统一保留文件元数据，并兼容旧 Markdown 下载链接。
@@ -1334,5 +1346,18 @@ WorkBuddy 式「专家」= **配置模板**（非常驻 Agent，运行时按配�
 - gateway 未重启，nginx 未修改或 reload，未产生非 Git backup；最终服务均为 active，首页与 `/health` 为 200，未登录 `/api/auth/me` 为 401，新资源 MIME 正确。
 - 生产浏览器确认一级导航与历史任务 active 均使用 `silver` / `#C0C0C0`，控制台为空；当前无用户登录会话，未进行真实侧栏点击验收。
 - 详见前端 `docs/releases/2026-07-28-前台侧栏互斥选中态-v3.zh-CN.md`。
+
+---
+
+# 2026-07-28 附件直读与服务器文件审批
+
+- 当前会话附件新增 `attachment_read`，只按清单内附件 ID 读取根目录内抽取文本并支持分页；搜索和正文均强制脱敏，不再向模型暴露服务器路径。
+- API Agent 固定保留 `artifacts`、`attachments`、`file_read` 三个受控工具集；附件不再回退到代码执行，个人工作区内 `read_file` 直接读取，工作区外普通文件弹出结构化审批，敏感文件继续硬拒绝。
+- 前端审批弹窗先完成 DOM 更新再 ACK；普通 `running` 轮询不再提前清空弹窗，只有显式 `pending_approval: null` 或终态才清理。
+- 本地 `py_compile` 通过；生产 `py_compile` 与专项测试 `48 passed, 2 warnings`；本任务唯一一次前端构建通过（621 模块）。
+- 后端源码/测试、前端源码和资源已部署，资源为 `index-Cu9odTEH.js` / `index-C-lynkBe.css` / `answerChartRuntime-CvBwvmlO.js`；gateway 只重启一次，nginx 未修改或 reload。
+- 最终 gateway/nginx active，首页与 `/health` 为 200，未登录 `/api/auth/me` 为 401，新 JS/CSS/字体为 200 且 MIME 符合当前 nginx 配置，gateway 新进程无 error 级日志，生产浏览器控制台为空。
+- 本轮未修改非 Git 配置或数据，未产生非 Git backup；代码和文档保持未提交，未执行 commit/push。
+- 详见后端 `docs/releases/2026-07-28-文件生成与审批等待优化-v1.zh-CN.md` 与前端 `docs/releases/2026-07-28-审批断线恢复与快速确认-v1.zh-CN.md`。
 
 ---

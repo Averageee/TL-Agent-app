@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict
 
+from agent.redact import redact_sensitive_text
 from gateway.session_context import get_session_env
 from tools.registry import registry, tool_error
 
@@ -56,20 +57,69 @@ def attachment_search(query: str, limit: int = 10) -> Dict[str, Any]:
         results = []
         for attachment_id, name, snippet, _rank in rows:
             item = items.get(str(attachment_id), {})
-            stored = str(item.get("stored_name") or "")
-            extracted = str(item.get("extracted_name") or "")
             results.append({
                 "attachment_id": attachment_id,
                 "name": name,
                 "kind": item.get("kind", "document"),
                 "size": item.get("size", 0),
-                "file_path": str(root / stored) if stored else "",
-                "text_path": str(root / extracted) if extracted else "",
-                "snippet": snippet or "",
+                "snippet": redact_sensitive_text(snippet or "", force=True),
             })
         return {"query": query, "count": len(results), "results": results}
     except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError) as exc:
         return tool_error(f"Attachment search failed: {exc}")
+
+
+def attachment_read(attachment_id: str, offset: int = 1, limit: int = 500) -> Dict[str, Any]:
+    """Read extracted text for one attachment from the active web run only."""
+    root = _attachment_root()
+    if not root:
+        return tool_error("No attachments are available in the current conversation.")
+    attachment_id = str(attachment_id or "").strip().lower()
+    if not re.fullmatch(r"[a-f0-9]{16}", attachment_id):
+        return tool_error("attachment_id is invalid")
+    try:
+        offset = max(1, int(offset or 1))
+        limit = max(1, min(int(limit or 500), 2000))
+    except (TypeError, ValueError):
+        return tool_error("offset and limit must be integers")
+
+    manifest_path = root / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        item = next(
+            (
+                entry for entry in manifest.get("items", [])
+                if isinstance(entry, dict) and str(entry.get("id") or "") == attachment_id
+            ),
+            None,
+        )
+        if item is None:
+            return tool_error("Attachment is not available in the current conversation.")
+        if item.get("kind") == "image":
+            return tool_error("Image attachments are provided to supported vision models directly.")
+        extracted_name = str(item.get("extracted_name") or "").strip()
+        if not extracted_name:
+            return tool_error("This attachment has no extracted text.")
+        text_path = (root / extracted_name).resolve()
+        text_path.relative_to(root)
+        if not text_path.is_file():
+            return tool_error("The extracted attachment text is unavailable.")
+        lines = text_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return tool_error(f"Attachment read failed: {exc}")
+
+    end = min(len(lines), offset - 1 + limit)
+    selected = "\n".join(lines[offset - 1:end])
+    return {
+        "attachment_id": attachment_id,
+        "name": str(item.get("name") or attachment_id),
+        "content": redact_sensitive_text(selected, force=True),
+        "offset": offset,
+        "lines_returned": max(0, end - (offset - 1)),
+        "total_lines": len(lines),
+        "truncated": end < len(lines),
+        "next_offset": end + 1 if end < len(lines) else None,
+    }
 
 
 ATTACHMENT_SEARCH_SCHEMA = {
@@ -89,6 +139,35 @@ ATTACHMENT_SEARCH_SCHEMA = {
 }
 
 
+ATTACHMENT_READ_SCHEMA = {
+    "name": "attachment_read",
+    "description": (
+        "Read extracted text from one file attached to the current web conversation. "
+        "Use the attachment ID supplied by the system; this tool cannot read arbitrary server paths."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "attachment_id": {
+                "type": "string",
+                "description": "The 16-character attachment ID supplied in the conversation context.",
+            },
+            "offset": {
+                "type": "integer",
+                "description": "First extracted-text line to return (1-based).",
+                "default": 1,
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum lines to return (default 500, max 2000).",
+                "default": 500,
+            },
+        },
+        "required": ["attachment_id"],
+    },
+}
+
+
 registry.register(
     name="attachment_search",
     toolset="attachments",
@@ -96,4 +175,18 @@ registry.register(
     handler=lambda args, **_kw: attachment_search(args.get("query", ""), args.get("limit", 10)),
     check_fn=check_attachment_search_requirements,
     emoji="📎",
+)
+
+registry.register(
+    name="attachment_read",
+    toolset="attachments",
+    schema=ATTACHMENT_READ_SCHEMA,
+    handler=lambda args, **_kw: attachment_read(
+        args.get("attachment_id", ""),
+        args.get("offset", 1),
+        args.get("limit", 500),
+    ),
+    check_fn=check_attachment_search_requirements,
+    emoji="📄",
+    max_result_size_chars=100_000,
 )

@@ -55,6 +55,7 @@ def _create_runs_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_get("/v1/runs/{run_id}", adapter._handle_get_run)
     app.router.add_get("/v1/runs/{run_id}/events", adapter._handle_run_events)
     app.router.add_post("/v1/runs/{run_id}/approval", adapter._handle_run_approval)
+    app.router.add_post("/v1/runs/{run_id}/approval/ack", adapter._handle_run_approval_ack)
     app.router.add_post("/v1/runs/{run_id}/stop", adapter._handle_stop_run)
     return app
 
@@ -470,6 +471,57 @@ class TestRunEvents:
             "once",
             resolve_all=False,
         )
+
+    @pytest.mark.asyncio
+    async def test_approval_ack_resolves_matching_pending_delivery(self, adapter):
+        from tools.approval import _ApprovalEntry, _gateway_queues
+
+        app = _create_runs_app(adapter)
+        run_id = "run_ack"
+        session_key = "approval-run-ack"
+        approval_id = "approval-123"
+        adapter._run_statuses[run_id] = {
+            "run_id": run_id,
+            "status": "waiting_for_approval",
+            "owner": "test-user",
+        }
+        adapter._run_approval_sessions[run_id] = session_key
+        entry = _ApprovalEntry({"approval_id": approval_id})
+        _gateway_queues[session_key] = [entry]
+        try:
+            async with TestClient(TestServer(app)) as cli:
+                response = await cli.post(
+                    f"/v1/runs/{run_id}/approval/ack",
+                    json={"approval_id": approval_id},
+                )
+                body = await response.json()
+        finally:
+            _gateway_queues.pop(session_key, None)
+
+        assert response.status == 200
+        assert body["acknowledged"] is True
+        assert entry.ack_event.is_set()
+
+    @pytest.mark.asyncio
+    async def test_approval_ack_without_matching_pending_returns_409(self, adapter):
+        app = _create_runs_app(adapter)
+        run_id = "run_ack_missing"
+        adapter._run_statuses[run_id] = {
+            "run_id": run_id,
+            "status": "waiting_for_approval",
+            "owner": "test-user",
+        }
+        adapter._run_approval_sessions[run_id] = "approval-run-missing"
+
+        async with TestClient(TestServer(app)) as cli:
+            response = await cli.post(
+                f"/v1/runs/{run_id}/approval/ack",
+                json={"approval_id": "missing"},
+            )
+            body = await response.json()
+
+        assert response.status == 409
+        assert body["error"]["code"] == "approval_not_pending"
 
     @pytest.mark.asyncio
     async def test_events_not_found_returns_404(self, adapter):

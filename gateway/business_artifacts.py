@@ -29,6 +29,9 @@ _MAX_TEXT_PREVIEW = 8_000
 _MAX_PREVIEW_ROWS = 12
 _MAX_PREVIEW_COLUMNS = 8
 _MAX_ARCHIVE_ENTRIES = 200
+_MAX_CONTENT_LENGTH = 1_000_000
+_MAX_SLIDES = 100
+_MAX_BULLETS_PER_SLIDE = 100
 _CARD_LIMIT = 6
 
 _MIME_BY_EXTENSION = {
@@ -208,11 +211,10 @@ def _pdf_page_count(path: Path) -> int:
         return 0
 
 
-def _convert_office_preview(path: Path, owner_root: Path, artifact_id: str) -> Dict[str, Any]:
+def _convert_office_to_pdf(path: Path, destination: Path) -> bool:
     executable = shutil.which("libreoffice") or shutil.which("soffice")
     if not executable:
-        return {"kind": "none", "available": False}
-    preview_path = owner_root / f"{artifact_id}.preview.pdf"
+        return False
     with tempfile.TemporaryDirectory(prefix="tl-agent-office-") as temp_dir:
         profile = Path(temp_dir) / "profile"
         output_dir = Path(temp_dir) / "output"
@@ -240,11 +242,18 @@ def _convert_office_preview(path: Path, owner_root: Path, artifact_id: str) -> D
             )
             converted = output_dir / f"{path.stem}.pdf"
             if not converted.is_file() or converted.stat().st_size <= 0:
-                return {"kind": "none", "available": False}
-            converted.replace(preview_path)
-            _chmod_file(preview_path)
+                return False
+            converted.replace(destination)
+            _chmod_file(destination)
         except (OSError, subprocess.SubprocessError):
-            return {"kind": "none", "available": False}
+            return False
+    return True
+
+
+def _convert_office_preview(path: Path, owner_root: Path, artifact_id: str) -> Dict[str, Any]:
+    preview_path = owner_root / f"{artifact_id}.preview.pdf"
+    if not _convert_office_to_pdf(path, preview_path):
+        return {"kind": "none", "available": False}
     return {
         "kind": "pdf",
         "available": True,
@@ -406,6 +415,178 @@ def create_xlsx(
             session_id=session_id,
             extra={"row_count": len(normalized_rows), "column_count": len(normalized_columns)},
         )
+
+
+def create_csv(
+    owner: str,
+    title: str,
+    columns: Iterable[Any],
+    rows: Iterable[Dict[str, Any]],
+    *,
+    session_id: str = "",
+) -> Dict[str, Any]:
+    """Create an Excel-compatible UTF-8 CSV and register it."""
+    normalized_columns = _normalize_columns(columns)
+    normalized_rows = [row for row in list(rows or [])[:_MAX_ROWS] if isinstance(row, dict)]
+    filename = _safe_filename(title, "data")
+    if not filename.lower().endswith(".csv"):
+        filename = f"{filename}.csv"
+    with tempfile.TemporaryDirectory(prefix="tl-agent-csv-") as temp_dir:
+        output_path = Path(temp_dir) / filename
+        with output_path.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow([item["label"] for item in normalized_columns])
+            for row in normalized_rows:
+                writer.writerow([_cell_value(row.get(item["key"])) for item in normalized_columns])
+        return register_file(
+            owner,
+            output_path,
+            filename=filename,
+            session_id=session_id,
+            extra={"row_count": len(normalized_rows), "column_count": len(normalized_columns)},
+        )
+
+
+def create_text(
+    owner: str,
+    title: str,
+    content: str,
+    *,
+    extension: str = "txt",
+    session_id: str = "",
+) -> Dict[str, Any]:
+    """Create and register a bounded UTF-8 text, Markdown, or JSON file."""
+    extension = str(extension or "txt").lower().lstrip(".")
+    if extension not in {"txt", "md", "json"}:
+        raise ValueError("unsupported text artifact extension")
+    text = str(content or "")[:_MAX_CONTENT_LENGTH]
+    if extension == "json":
+        loaded = json.loads(text)
+        text = json.dumps(loaded, ensure_ascii=False, indent=2)
+    filename = _safe_filename(title, "document")
+    if not filename.lower().endswith(f".{extension}"):
+        filename = f"{filename}.{extension}"
+    with tempfile.TemporaryDirectory(prefix="tl-agent-text-") as temp_dir:
+        output_path = Path(temp_dir) / filename
+        output_path.write_text(text, encoding="utf-8")
+        return register_file(owner, output_path, filename=filename, session_id=session_id)
+
+
+def _write_docx(path: Path, title: str, content: str) -> None:
+    try:
+        from docx import Document
+        from docx.shared import Pt
+    except ImportError as exc:
+        raise RuntimeError("Word generation requires python-docx") from exc
+
+    document = Document()
+    normal = document.styles["Normal"]
+    normal.font.name = "Noto Sans CJK SC"
+    normal.font.size = Pt(11)
+    if title:
+        document.add_heading(str(title)[:200], level=0)
+    for raw_line in str(content or "")[:_MAX_CONTENT_LENGTH].splitlines():
+        line = raw_line.rstrip()
+        if not line:
+            document.add_paragraph()
+        elif line.startswith("### "):
+            document.add_heading(line[4:], level=3)
+        elif line.startswith("## "):
+            document.add_heading(line[3:], level=2)
+        elif line.startswith("# "):
+            document.add_heading(line[2:], level=1)
+        elif line.startswith(("- ", "* ")):
+            document.add_paragraph(line[2:], style="List Bullet")
+        else:
+            document.add_paragraph(line)
+    document.save(path)
+
+
+def create_docx(
+    owner: str,
+    title: str,
+    content: str,
+    *,
+    filename: str = "",
+    session_id: str = "",
+) -> Dict[str, Any]:
+    """Create a simple structured Word document and register it."""
+    safe_name = _safe_filename(filename or title, "document")
+    if not safe_name.lower().endswith(".docx"):
+        safe_name = f"{safe_name}.docx"
+    with tempfile.TemporaryDirectory(prefix="tl-agent-docx-") as temp_dir:
+        output_path = Path(temp_dir) / safe_name
+        _write_docx(output_path, title, content)
+        return register_file(owner, output_path, filename=safe_name, session_id=session_id)
+
+
+def create_pptx(
+    owner: str,
+    title: str,
+    slides: Iterable[Dict[str, Any]],
+    *,
+    filename: str = "",
+    session_id: str = "",
+) -> Dict[str, Any]:
+    """Create a structured presentation and register it."""
+    try:
+        from pptx import Presentation
+        from pptx.util import Pt
+    except ImportError as exc:
+        raise RuntimeError("Presentation generation requires python-pptx") from exc
+
+    normalized_slides = [item for item in list(slides or [])[:_MAX_SLIDES] if isinstance(item, dict)]
+    if not normalized_slides:
+        normalized_slides = [{"title": title or "演示文稿", "bullets": []}]
+    safe_name = _safe_filename(filename or title, "presentation")
+    if not safe_name.lower().endswith(".pptx"):
+        safe_name = f"{safe_name}.pptx"
+    with tempfile.TemporaryDirectory(prefix="tl-agent-pptx-") as temp_dir:
+        output_path = Path(temp_dir) / safe_name
+        presentation = Presentation()
+        for item in normalized_slides:
+            slide = presentation.slides.add_slide(presentation.slide_layouts[1])
+            slide.shapes.title.text = str(item.get("title") or title or "")[:300]
+            body = slide.placeholders[1].text_frame
+            body.clear()
+            bullets = item.get("bullets") if isinstance(item.get("bullets"), list) else []
+            for index, value in enumerate(bullets[:_MAX_BULLETS_PER_SLIDE]):
+                paragraph = body.paragraphs[0] if index == 0 else body.add_paragraph()
+                paragraph.text = str(value)[:2_000]
+                paragraph.level = 0
+                for run in paragraph.runs:
+                    run.font.name = "Noto Sans CJK SC"
+                    run.font.size = Pt(22)
+        presentation.save(output_path)
+        return register_file(
+            owner,
+            output_path,
+            filename=safe_name,
+            session_id=session_id,
+            extra={"page_count": len(normalized_slides)},
+        )
+
+
+def create_pdf(
+    owner: str,
+    title: str,
+    content: str,
+    *,
+    filename: str = "",
+    session_id: str = "",
+) -> Dict[str, Any]:
+    """Create a PDF through the same LibreOffice path used for previews."""
+    safe_name = _safe_filename(filename or title, "document")
+    if not safe_name.lower().endswith(".pdf"):
+        safe_name = f"{Path(safe_name).stem}.pdf"
+    with tempfile.TemporaryDirectory(prefix="tl-agent-pdf-") as temp_dir:
+        temp_root = Path(temp_dir)
+        source = temp_root / f"{Path(safe_name).stem}.docx"
+        output_path = temp_root / safe_name
+        _write_docx(source, title, content)
+        if not _convert_office_to_pdf(source, output_path):
+            raise RuntimeError("PDF generation requires a working LibreOffice installation")
+        return register_file(owner, output_path, filename=safe_name, session_id=session_id)
 
 
 def get_artifact(owner: str, artifact_id: str) -> Dict[str, Any] | None:

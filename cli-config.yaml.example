@@ -591,6 +591,15 @@ skills:
   #   - /home/shared/team-skills
 
 # =============================================================================
+# Interactive Approval
+# =============================================================================
+approvals:
+  # Maximum time to wait for a web user's approval response.
+  gateway_timeout: 60
+  # Fail fast when the browser does not confirm receiving the approval event.
+  gateway_ack_timeout: 5
+
+# =============================================================================
 # Agent Behavior
 # =============================================================================
 agent:

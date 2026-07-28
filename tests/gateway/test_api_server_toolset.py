@@ -32,6 +32,15 @@ class TestHermesApiServerToolset:
         for tool in expected:
             assert tool in tools, f"Missing expected tool: {tool}"
 
+    def test_artifacts_toolset_contains_controlled_generator(self):
+        assert resolve_toolset("artifacts") == ["artifact_create"]
+
+    def test_attachments_toolset_contains_scoped_search_and_read(self):
+        assert resolve_toolset("attachments") == ["attachment_read", "attachment_search"]
+
+    def test_file_read_toolset_does_not_enable_file_writes(self):
+        assert resolve_toolset("file_read") == ["read_file"]
+
     def test_toolset_includes_browser_tools(self):
         tools = resolve_toolset("hermes-api-server")
         for tool in ["browser_navigate", "browser_snapshot", "browser_click",
@@ -93,6 +102,7 @@ class TestApiServerAdapterToolset:
             toolsets = call_kwargs.kwargs.get("enabled_toolsets")
             assert isinstance(toolsets, list)
             assert len(toolsets) > 0
+            assert {"artifacts", "attachments", "file_read"}.issubset(toolsets)
             assert call_kwargs.kwargs.get("platform") == "api_server"
 
     @patch("gateway.platforms.api_server.AIOHTTP_AVAILABLE", True)
@@ -144,4 +154,41 @@ class TestApiServerAdapterToolset:
             mock_agent_cls.assert_called_once()
             call_kwargs = mock_agent_cls.call_args
             toolsets = call_kwargs.kwargs.get("enabled_toolsets")
-            assert sorted(toolsets) == ["terminal", "web"]
+            assert sorted(toolsets) == [
+                "artifacts", "attachments", "file_read", "terminal", "web",
+            ]
+
+    @patch("gateway.platforms.api_server.AIOHTTP_AVAILABLE", True)
+    def test_expert_toolset_narrowing_keeps_artifact_create_schema(self):
+        from gateway.platforms.api_server import APIServerAdapter
+        from gateway.config import PlatformConfig
+        import model_tools
+
+        adapter = APIServerAdapter(PlatformConfig())
+        production_like_config = {
+            "platform_toolsets": {
+                "api_server": ["web", "code_execution", "delegation"]
+            }
+        }
+        with patch("gateway.run._resolve_runtime_agent_kwargs") as mock_kwargs, \
+             patch("gateway.run._resolve_gateway_model", return_value="test/model"), \
+             patch("gateway.run._load_gateway_config", return_value=production_like_config), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_kwargs.return_value = {
+                "api_key": "test-key", "base_url": None, "provider": None,
+                "api_mode": None, "command": None, "args": [],
+            }
+            mock_agent_cls.return_value = MagicMock()
+
+            adapter._create_agent(toolsets=["web"])
+
+        enabled = mock_agent_cls.call_args.kwargs["enabled_toolsets"]
+        assert sorted(enabled) == ["artifacts", "attachments", "file_read", "web"]
+        definitions = model_tools.get_tool_definitions(
+            enabled_toolsets=enabled,
+            disabled_toolsets=["skills"],
+            quiet_mode=True,
+        )
+        names = {item["function"]["name"] for item in definitions}
+        assert "artifact_create" in names
+        assert "read_file" in names

@@ -37,7 +37,7 @@ _HERMES_CORE_TOOLS = [
     # via check_fn in tools/read_terminal_tool.py — hidden outside the GUI).
     "read_terminal",
     # File manipulation
-    "read_file", "write_file", "patch", "search_files",
+    "read_file", "write_file", "patch", "search_files", "artifact_create",
     # Vision + image generation
     "vision_analyze", "image_generate",
     # Skills
@@ -122,8 +122,8 @@ TOOLSETS = {
     },
 
     "attachments": {
-        "description": "Search the files attached to the current API conversation",
-        "tools": ["attachment_search"],
+        "description": "Search and read files attached to the current API conversation",
+        "tools": ["attachment_search", "attachment_read"],
         "includes": []
     },
 
@@ -205,7 +205,19 @@ TOOLSETS = {
     
     "file": {
         "description": "File manipulation tools: read, write, patch (with fuzzy matching), and search (content + files)",
-        "tools": ["read_file", "write_file", "patch", "search_files"],
+        "tools": ["read_file", "write_file", "patch", "search_files", "artifact_create"],
+        "includes": []
+    },
+
+    "file_read": {
+        "description": "Read-only server file access with user-workspace isolation and approval",
+        "tools": ["read_file"],
+        "includes": []
+    },
+
+    "artifacts": {
+        "description": "Controlled user-scoped downloadable file generation",
+        "tools": ["artifact_create"],
         "includes": []
     },
     
