@@ -176,10 +176,12 @@ async def test_share_is_owner_scoped_and_public_snapshot_is_minimal(adapter, tmp
 async def test_share_reuses_token_includes_owned_files_and_revoke_deletes_snapshot(
     adapter, tmp_path, monkeypatch
 ):
-    generated = tmp_path / "report.txt"
-    generated.write_text("generated snapshot", encoding="utf-8")
-    artifact = business_artifacts.register_file(
-        "u1001", generated, filename="报告.txt", session_id="web-session-1"
+    artifact = business_artifacts.create_html(
+        "u1001",
+        "报告页面",
+        '<main><h1>报告页面</h1><a href="https://example.com">来源</a></main>',
+        filename="报告页面.html",
+        session_id="web-session-1",
     )
     attachment_id = "b" * 16
     attachment_source = _write_attachment(adapter, "u1001", attachment_id)
@@ -214,7 +216,14 @@ async def test_share_reuses_token_includes_owned_files_and_revoke_deletes_snapsh
         downloads = []
         for file in files:
             download = await client.get(file["download_url"])
-            downloads.append((download.status, await download.read()))
+            downloads.append({
+                "kind": file["kind"],
+                "status": download.status,
+                "body": await download.read(),
+                "content_type": download.headers.get("Content-Type", ""),
+                "disposition": download.headers.get("Content-Disposition", ""),
+                "nosniff": download.headers.get("X-Content-Type-Options", ""),
+            })
 
         revoke = await client.delete("/api/conversation-shares/web-session-1", headers=headers)
         revoke_payload = await revoke.json()
@@ -224,7 +233,11 @@ async def test_share_reuses_token_includes_owned_files_and_revoke_deletes_snapsh
     assert second_payload["expires_at"] > first_expiry
     assert [turn["index"] for turn in public["turns"]] == [0, 1]
     assert {file["kind"] for file in files} == {"attachment", "generated"}
-    assert all(status == 200 and body for status, body in downloads)
+    assert all(item["status"] == 200 and item["body"] for item in downloads)
+    generated_download = next(item for item in downloads if item["kind"] == "generated")
+    assert generated_download["content_type"].startswith("text/html")
+    assert generated_download["disposition"].startswith("attachment;")
+    assert generated_download["nosniff"] == "nosniff"
     assert revoke.status == 200
     assert revoke_payload["revoked"] is True
     assert gone.status == 410

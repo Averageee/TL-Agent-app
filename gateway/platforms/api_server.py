@@ -1137,8 +1137,9 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         )
         artifact_rules = (
             "【可下载文件生成规则】\n"
-            "用户要求生成或导出 XLSX、CSV、DOCX、PPTX、PDF、TXT、Markdown 或 JSON 文件时，必须直接调用 artifact_create。"
+            "用户要求生成或导出 XLSX、CSV、DOCX、PPTX、PDF、HTML、TXT、Markdown 或 JSON 文件时，必须直接调用 artifact_create。"
             "不得为这些常规文件调用 execute_code、terminal、write_file 或 search_files，也不得自行选择 /root 或其他文件目录。"
+            "HTML 必须是静态自包含页面，可以使用内联 CSS，但不得包含脚本、表单、嵌入页面或远程资源；普通 HTTPS 跳转链接除外。"
             "artifact_create 成功后使用其返回的文件结果完成回答，不要再次搜索、复制或重新创建同一文件。"
         )
         identity = language_rules + "\n\n" + format_rules + "\n\n" + chart_rules + "\n\n" + workflow_rules + "\n\n" + artifact_rules + "\n\n" + (

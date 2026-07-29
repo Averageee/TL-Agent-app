@@ -1,5 +1,15 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-29：静态 HTML 文件生成与下载（✅ 已部署）
+
+- `artifact_create` 新增 `html`，支持完整 HTML5 文档和自动包装的片段；参考 `langchao.html` 所需的内联 CSS、响应式布局、表格、页内锚点与 HTTPS 跳转均可直接生成下载。
+- HTML 限制为 1 MB 静态自包含页面；外链自动补 `noopener noreferrer`，脚本、事件、表单、嵌入页面、远程资源和 CSS 网络加载均拒绝。
+- 登录态与七天公开分享快照均只提供 `attachment + nosniff` 下载，不在 TL-Agent 站内预览或执行 HTML；前端无需改动或构建。
+- 本地 `py_compile` 和参考文件真实生成 smoke 通过；生产 `py_compile` 与工具、下载、分享专项测试 `26 passed`。
+- 后端源码和测试已部署，`hermes-gateway` 重启一次，nginx 未修改或 reload；最终两服务 active，首页/health/auth 为 200/200/401，新进程无 error 日志。
+- 未修改非 Git 配置、凭据或运行数据，未产生非 Git backup；代码和文档保持未提交，未执行 commit/push。
+- 详见 `docs/releases/2026-07-29-静态HTML文件生成与下载-v1.zh-CN.md`。
+
 ## 2026-07-29：回答操作栏分享图标与详情（✅ 已部署）
 
 - 回答操作栏分享入口改为弯箭头图标；“重新回答”后新增三点“详情”入口，按轮展示实际模型与北京时间完成时刻。

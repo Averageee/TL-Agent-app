@@ -13,7 +13,7 @@ ARTIFACT_CREATE_SCHEMA = {
     "description": (
         "Create a downloadable user file through TL-Agent's controlled artifact store. "
         "MUST be used instead of execute_code, terminal, write_file, or search_files when the user asks to "
-        "generate/export an XLSX, CSV, DOCX, PPTX, PDF, TXT, Markdown, or JSON file. "
+        "generate/export an XLSX, CSV, DOCX, PPTX, PDF, HTML, TXT, Markdown, or JSON file. "
         "The tool chooses the safe user-scoped path and returns the artifact metadata used by the file card."
     ),
     "parameters": {
@@ -21,7 +21,7 @@ ARTIFACT_CREATE_SCHEMA = {
         "properties": {
             "format": {
                 "type": "string",
-                "enum": ["xlsx", "csv", "docx", "pptx", "pdf", "txt", "md", "json"],
+                "enum": ["xlsx", "csv", "docx", "pptx", "pdf", "html", "txt", "md", "json"],
                 "description": "Output file format.",
             },
             "filename": {
@@ -34,7 +34,10 @@ ARTIFACT_CREATE_SCHEMA = {
             },
             "content": {
                 "type": "string",
-                "description": "Body for DOCX/PDF/TXT/Markdown, or valid JSON text for JSON output.",
+                "description": (
+                    "Body for DOCX/PDF/TXT/Markdown, valid JSON text for JSON output, or a self-contained "
+                    "static document/fragment for HTML output. HTML may use inline CSS but no scripts or remote resources."
+                ),
             },
             "columns": {
                 "type": "array",
@@ -78,6 +81,7 @@ def _artifact_create(args: Dict[str, Any], **_kwargs) -> str:
         from gateway.business_artifacts import (
             create_csv,
             create_docx,
+            create_html,
             create_pdf,
             create_pptx,
             create_text,
@@ -92,6 +96,8 @@ def _artifact_create(args: Dict[str, Any], **_kwargs) -> str:
             artifact = create_text(owner, filename or title, content, extension=output_format, session_id=session_id)
         elif output_format == "docx":
             artifact = create_docx(owner, title, content, filename=filename, session_id=session_id)
+        elif output_format == "html":
+            artifact = create_html(owner, title, content, filename=filename, session_id=session_id)
         elif output_format == "pptx":
             artifact = create_pptx(owner, title, args.get("slides") or [], filename=filename, session_id=session_id)
         elif output_format == "pdf":

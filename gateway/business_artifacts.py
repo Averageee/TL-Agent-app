@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import json
 import mimetypes
@@ -13,8 +14,11 @@ import tempfile
 import uuid
 import zipfile
 from datetime import date, datetime, timezone
+from html import escape
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
+from urllib.parse import urlsplit
 
 from hermes_constants import get_hermes_home
 
@@ -37,6 +41,7 @@ _CARD_LIMIT = 6
 _MIME_BY_EXTENSION = {
     ".csv": "text/csv",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".html": "text/html; charset=utf-8",
     ".json": "application/json",
     ".md": "text/markdown",
     ".pdf": "application/pdf",
@@ -44,6 +49,262 @@ _MIME_BY_EXTENSION = {
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".zip": "application/zip",
 }
+
+_HTML_DOCUMENT_TAGS = {"html", "head", "body"}
+_HTML_VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+_HTML_FORBIDDEN_TAGS = {
+    "applet",
+    "audio",
+    "base",
+    "button",
+    "canvas",
+    "embed",
+    "fieldset",
+    "form",
+    "frame",
+    "frameset",
+    "iframe",
+    "input",
+    "link",
+    "math",
+    "object",
+    "option",
+    "portal",
+    "script",
+    "select",
+    "source",
+    "svg",
+    "textarea",
+    "track",
+    "video",
+    "webview",
+}
+_HTML_NETWORK_ATTRIBUTES = {
+    "action",
+    "archive",
+    "background",
+    "cite",
+    "classid",
+    "codebase",
+    "data",
+    "dynsrc",
+    "formaction",
+    "longdesc",
+    "lowsrc",
+    "manifest",
+    "ping",
+    "poster",
+    "profile",
+    "srcdoc",
+    "srcset",
+    "usemap",
+    "xlink:href",
+    "xml:base",
+}
+_DATA_IMAGE_RE = re.compile(
+    r"^data:image/(?:png|jpeg|gif|webp|avif);base64,([A-Za-z0-9+/]*={0,2})$",
+    re.IGNORECASE,
+)
+_CSS_ESCAPE_RE = re.compile(
+    r"\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|((?:\r\n)|[\n\r\f])|(.))",
+    re.DOTALL,
+)
+
+
+def _decode_css_escapes(value: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        hexadecimal, newline, escaped = match.groups()
+        if hexadecimal:
+            codepoint = int(hexadecimal, 16)
+            return "\ufffd" if codepoint == 0 or codepoint > 0x10FFFF else chr(codepoint)
+        if newline:
+            return ""
+        return escaped or ""
+
+    return _CSS_ESCAPE_RE.sub(replace, value)
+
+
+def _validate_static_css(value: str) -> None:
+    scan = _decode_css_escapes(str(value or ""))
+    scan = re.sub(r"/\*.*?\*/", "", scan, flags=re.DOTALL).casefold()
+    forbidden_patterns = {
+        r"\burl\s*\(": "CSS url() is not allowed",
+        r"@\s*import\b": "CSS @import is not allowed",
+        r"\bexpression\s*\(": "CSS expression() is not allowed",
+        r"\bbehavior\s*:": "CSS behavior is not allowed",
+        r"-moz-binding\s*:": "CSS binding is not allowed",
+        r"\bprogid\s*:": "legacy executable CSS filters are not allowed",
+        r"(?:^|[^\w-])(?:-webkit-)?image(?:-set)?\s*\(": "CSS network images are not allowed",
+    }
+    for pattern, message in forbidden_patterns.items():
+        if re.search(pattern, scan):
+            raise ValueError(message)
+
+
+def _normalize_https_href(value: str) -> tuple[str, bool]:
+    href = str(value or "").strip()
+    if not href:
+        raise ValueError("empty HTML links are not allowed")
+    if any(ord(char) < 0x20 for char in href) or "\\" in href:
+        raise ValueError("HTML link contains invalid characters")
+    if href.startswith("#"):
+        return href, False
+    parsed = urlsplit(href)
+    if parsed.scheme.casefold() != "https" or not parsed.netloc or parsed.username or parsed.password:
+        raise ValueError("HTML links must use a page anchor or HTTPS URL")
+    return href, True
+
+
+def _validate_data_image(value: str) -> str:
+    source = str(value or "").strip()
+    match = _DATA_IMAGE_RE.fullmatch(source)
+    if not match:
+        raise ValueError("HTML images must be embedded PNG, JPEG, GIF, WebP, or AVIF data")
+    try:
+        base64.b64decode(match.group(1), validate=True)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("HTML image data is invalid") from exc
+    return source
+
+
+class _StaticHTMLNormalizer(HTMLParser):
+    def __init__(self, title: str):
+        super().__init__(convert_charrefs=False)
+        self.title = title
+        self.output: List[str] = []
+        self.document_tag_counts = {tag: 0 for tag in _HTML_DOCUMENT_TAGS}
+        self.document_end_counts = {tag: 0 for tag in _HTML_DOCUMENT_TAGS}
+        self.doctype_count = 0
+        self.style_depth = 0
+
+    def _render_start_tag(self, tag: str, attrs: list[tuple[str, str | None]], *, closed: bool) -> None:
+        tag = tag.casefold()
+        if not re.fullmatch(r"[a-z][a-z0-9:-]*", tag):
+            raise ValueError("HTML tag name is invalid")
+        if tag in _HTML_FORBIDDEN_TAGS:
+            raise ValueError(f"HTML tag <{tag}> is not allowed")
+        if tag in self.document_tag_counts:
+            self.document_tag_counts[tag] += 1
+
+        normalized: list[tuple[str, str | None]] = []
+        seen = set()
+        https_link = False
+        for raw_name, raw_value in attrs:
+            name = raw_name.casefold()
+            if not re.fullmatch(r"[a-z_:][a-z0-9_.:-]*", name):
+                raise ValueError("HTML attribute name is invalid")
+            if name in seen:
+                raise ValueError(f"duplicate HTML attribute {name} is not allowed")
+            seen.add(name)
+            value = raw_value
+            if name.startswith("on"):
+                raise ValueError("HTML event attributes are not allowed")
+            if name == "http-equiv" and tag == "meta":
+                raise ValueError("HTML meta http-equiv is not allowed")
+            if name == "style" and value is not None:
+                _validate_static_css(value)
+            if name == "href":
+                if tag != "a" or value is None:
+                    raise ValueError("HTML href is only allowed on links")
+                value, https_link = _normalize_https_href(value)
+            elif name == "src":
+                if tag != "img" or value is None:
+                    raise ValueError("HTML external resources are not allowed")
+                value = _validate_data_image(value)
+            elif name in _HTML_NETWORK_ATTRIBUTES:
+                raise ValueError(f"HTML attribute {name} is not allowed")
+            normalized.append((name, value))
+
+        if https_link:
+            rel_index = next((index for index, item in enumerate(normalized) if item[0] == "rel"), None)
+            if rel_index is None:
+                normalized.append(("rel", "noopener noreferrer"))
+            else:
+                rel_tokens = [token for token in str(normalized[rel_index][1] or "").split() if token]
+                existing = {token.casefold() for token in rel_tokens}
+                rel_tokens.extend(token for token in ("noopener", "noreferrer") if token not in existing)
+                normalized[rel_index] = ("rel", " ".join(rel_tokens))
+
+        rendered_attrs = "".join(
+            f" {name}" if value is None else f' {name}="{escape(value, quote=True)}"'
+            for name, value in normalized
+        )
+        suffix = " />" if closed else ">"
+        self.output.append(f"<{tag}{rendered_attrs}{suffix}")
+        if tag == "style":
+            self.style_depth += 1
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._render_start_tag(tag, attrs, closed=False)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.casefold() not in _HTML_VOID_TAGS:
+            raise ValueError(f"HTML tag <{tag.casefold()}> cannot be self-closing")
+        self._render_start_tag(tag, attrs, closed=True)
+        if tag.casefold() == "style":
+            self.style_depth -= 1
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.casefold()
+        if tag in _HTML_FORBIDDEN_TAGS:
+            raise ValueError(f"HTML tag <{tag}> is not allowed")
+        if tag in self.document_end_counts:
+            self.document_end_counts[tag] += 1
+        self.output.append(f"</{tag}>")
+        if tag == "style":
+            if self.style_depth <= 0:
+                raise ValueError("HTML style tag is malformed")
+            self.style_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self.style_depth:
+            _validate_static_css(data)
+        self.output.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        self.output.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        self.output.append(f"&#{name};")
+
+    def handle_comment(self, data: str) -> None:
+        self.output.append(f"<!--{data.replace('--', '- -')}-->")
+
+    def handle_decl(self, decl: str) -> None:
+        if " ".join(decl.casefold().split()) != "doctype html" or self.doctype_count:
+            raise ValueError("only one HTML5 doctype is allowed")
+        self.doctype_count += 1
+        self.output.append("<!DOCTYPE html>")
+
+    def handle_pi(self, _data: str) -> None:
+        raise ValueError("HTML processing instructions are not allowed")
+
+    def unknown_decl(self, _data: str) -> None:
+        raise ValueError("HTML declarations are not allowed")
+
+    def normalized(self) -> str:
+        self.close()
+        if self.style_depth:
+            raise ValueError("HTML style tag is not closed")
+        counts = self.document_tag_counts
+        end_counts = self.document_end_counts
+        is_document = all(counts[tag] == 1 and end_counts[tag] == 1 for tag in _HTML_DOCUMENT_TAGS)
+        if (any(counts.values()) or any(end_counts.values())) and not is_document:
+            raise ValueError("HTML must be a complete document or a fragment without html/head/body tags")
+        content = "".join(self.output)
+        if is_document:
+            return content if self.doctype_count else f"<!DOCTYPE html>\n{content}"
+        safe_title = escape(self.title or "TL-Agent 页面")
+        return (
+            "<!DOCTYPE html>\n"
+            '<html lang="zh-CN">\n<head>\n'
+            '  <meta charset="utf-8">\n'
+            '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            f"  <title>{safe_title}</title>\n"
+            "</head>\n<body>\n"
+            f"{content}\n"
+            "</body>\n</html>\n"
+        )
 
 
 def _root() -> Path:
@@ -470,6 +731,37 @@ def create_text(
         output_path = Path(temp_dir) / filename
         output_path.write_text(text, encoding="utf-8")
         return register_file(owner, output_path, filename=filename, session_id=session_id)
+
+
+def create_html(
+    owner: str,
+    title: str,
+    content: str,
+    *,
+    filename: str = "",
+    session_id: str = "",
+) -> Dict[str, Any]:
+    """Create a self-contained static HTML download without enabling inline preview."""
+    source = str(content or "")
+    if len(source.encode("utf-8")) > _MAX_CONTENT_LENGTH:
+        raise ValueError("HTML content exceeds the 1 MB limit")
+    safe_name = _safe_filename(filename or title, "page")
+    if not safe_name.lower().endswith(".html"):
+        safe_name = f"{safe_name}.html"
+    document_title = Path(safe_name).stem or str(title or "TL-Agent 页面")
+    parser = _StaticHTMLNormalizer(document_title)
+    try:
+        parser.feed(source)
+        normalized = parser.normalized()
+    except (UnicodeError, ValueError) as exc:
+        raise ValueError(f"invalid static HTML: {exc}") from exc
+    if len(normalized.encode("utf-8")) > _MAX_CONTENT_LENGTH:
+        raise ValueError("normalized HTML exceeds the 1 MB limit")
+
+    with tempfile.TemporaryDirectory(prefix="tl-agent-html-") as temp_dir:
+        output_path = Path(temp_dir) / safe_name
+        output_path.write_text(normalized, encoding="utf-8")
+        return register_file(owner, output_path, filename=safe_name, session_id=session_id)
 
 
 def _write_docx(path: Path, title: str, content: str) -> None:

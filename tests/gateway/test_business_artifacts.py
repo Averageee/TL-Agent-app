@@ -83,6 +83,28 @@ def test_business_artifact_download_preserves_auth_and_not_found():
     assert missing.status == 404
 
 
+def test_html_artifact_download_is_attachment_and_has_no_preview(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    artifact = business_artifacts.create_html(
+        "u1001",
+        "静态页面",
+        '<main style="display:grid"><h1>静态页面</h1></main>',
+        filename="静态页面.html",
+        session_id="session-html",
+    )
+    request = SimpleNamespace(match_info={"artifact_id": artifact["id"]})
+
+    download = asyncio.run(APIServerAdapter._handle_artifact_download(_adapter(), request))
+    preview = asyncio.run(APIServerAdapter._handle_artifact_preview(_adapter(), request))
+
+    assert isinstance(download, web.FileResponse)
+    assert download.headers["Content-Type"] == "text/html; charset=utf-8"
+    assert download.headers["Content-Disposition"].startswith("attachment; filename*=UTF-8''")
+    assert download.headers["X-Content-Type-Options"] == "nosniff"
+    assert download.headers["Cache-Control"] == "private, no-store"
+    assert preview.status == 404
+
+
 def test_register_text_and_bundle_more_than_six_files(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     artifacts = []
