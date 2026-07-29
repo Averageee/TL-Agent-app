@@ -65,6 +65,7 @@ from gateway.platforms.base import (
     is_network_accessible,
 )
 from gateway.platforms.api_server_approval import RunApprovalMixin
+from gateway.platforms.api_server_share import ConversationShareMixin
 
 logger = logging.getLogger(__name__)
 
@@ -799,7 +800,7 @@ except Exception:  # pragma: no cover - scanner is optional hardening
     _scan_cron_prompt = None
 
 
-class APIServerAdapter(RunApprovalMixin, BasePlatformAdapter):
+class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAdapter):
     """
     OpenAI-compatible HTTP API server adapter.
 
@@ -844,6 +845,7 @@ class APIServerAdapter(RunApprovalMixin, BasePlatformAdapter):
         self._session_db: Optional[Any] = None  # Lazy-init SessionDB for session continuity
         self._web_auth_lock = threading.Lock()
         self._web_user_skills_lock = threading.Lock()
+        self._conversation_share_lock = threading.RLock()
 
     @staticmethod
     def _parse_cors_origins(value: Any) -> tuple[str, ...]:
@@ -10228,6 +10230,7 @@ FETCH FIRST 10001 ROWS ONLY
                     session_id=body.get("session_id") or run_id,
                     owner=run_owner,
                     model=effective_model_name,
+                    completed_at=created_at,
                     attachment_count=len(run_attachments),
                     output=message,
                     last_event="run.completed",
@@ -10472,10 +10475,13 @@ FETCH FIRST 10001 ROWS ONLY
                             "timestamp": time.time(),
                             "artifact": artifact,
                         })
+                    completed_at = time.time()
                     q.put_nowait({
                         "event": "run.completed",
                         "run_id": run_id,
-                        "timestamp": time.time(),
+                        "timestamp": completed_at,
+                        "completed_at": completed_at,
+                        "model": effective_model_name,
                         "output": final_response,
                         "llm_output": llm_output,
                         "llm_output_recorded": llm_output_recorded,
@@ -10486,6 +10492,7 @@ FETCH FIRST 10001 ROWS ONLY
                     self._set_run_status(
                         run_id,
                         "completed",
+                        completed_at=completed_at,
                         output=final_response,
                         llm_output=llm_output,
                         llm_output_recorded=llm_output_recorded,
@@ -10790,6 +10797,14 @@ FETCH FIRST 10001 ROWS ONLY
             self._app.router.add_get("/api/web-conversations", self._handle_get_web_conversations)
             self._app.router.add_post("/api/web-conversations", self._handle_save_web_conversations)
             self._app.router.add_get("/api/web-conversations/{session_id}/export", self._handle_export_web_conversation)
+            self._app.router.add_post("/api/conversation-shares", self._handle_upsert_conversation_share)
+            self._app.router.add_get("/api/conversation-shares/{session_id}", self._handle_get_conversation_share)
+            self._app.router.add_delete("/api/conversation-shares/{session_id}", self._handle_revoke_conversation_share)
+            self._app.router.add_get("/api/conversation-shares/public/{token}", self._handle_public_conversation_share)
+            self._app.router.add_get(
+                "/api/conversation-shares/public/{token}/files/{file_id}",
+                self._handle_public_conversation_share_file,
+            )
             self._app.router.add_get("/api/experts", self._handle_list_web_experts)
             self._app.router.add_post("/api/experts/{name}/use", self._handle_record_web_expert_use)
             self._app.router.add_get("/api/catalog", self._handle_get_web_catalog)
@@ -10969,6 +10984,14 @@ FETCH FIRST 10001 ROWS ONLY
                 pass
             if hasattr(sweep_task, "add_done_callback"):
                 sweep_task.add_done_callback(self._background_tasks.discard)
+
+            share_sweep_task = asyncio.create_task(self._sweep_expired_conversation_shares())
+            try:
+                self._background_tasks.add(share_sweep_task)
+            except TypeError:
+                pass
+            if hasattr(share_sweep_task, "add_done_callback"):
+                share_sweep_task.add_done_callback(self._background_tasks.discard)
 
             # Refuse to start without authentication. The API server can
             # dispatch terminal-capable agent work, so every deployment needs

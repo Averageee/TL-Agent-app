@@ -1,5 +1,36 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-29：回答操作栏分享图标与详情（✅ 已部署）
+
+- 回答操作栏分享入口改为弯箭头图标；“重新回答”后新增三点“详情”入口，按轮展示实际模型与北京时间完成时刻。
+- 后端完成事件与轮询状态补齐实际模型和完成时间；新回答逐轮持久化，旧回答缺失时不猜测并显示“暂无记录”。
+- 本地 `py_compile`、Vue SFC/差异检查和唯一一次前端构建通过（626 模块）；生产 Run 状态/SSE 专项测试 `2 passed`。
+- 前后端源码、测试和新哈希资源已部署；资源为 `index-B4zKIXBc.js`、`index-Cl6OG3h-.css` 和 `answerChartRuntime-CvBwvmlO.js`，哈希资源先发布、`index.html` 最后覆盖。
+- `hermes-gateway` 重启一次，nginx 未修改或 reload；最终两服务 active，首页/health/auth 为 200/200/401，新进程无 error 日志，生产桌面/手机无横向溢出或脚本运行错误。
+- 未修改非 Git 配置、凭据或运行数据，未产生非 Git backup；代码和文档保持未提交，未执行 commit/push。
+- 详见前后端 `docs/releases/2026-07-29-回答操作栏分享图标与详情-v1.zh-CN.md`。
+
+## 2026-07-29：对话选择分享与只读公开页（✅ 已部署）
+
+- 前台已完成回答增加分享入口，进入后按完整轮次选择，默认最后一轮；复制链接会复用当前会话唯一令牌并把有效期续到七天。
+- 匿名分享仅展示选中的问题、最终回答、明确归属的附件和生成文件；不包含推理、工具、审批、反应、错误、员工工号、会话 ID 或源磁盘路径。
+- 分享文件复制进独立快照；撤销或过期先返回 `410`，再删除消息与文件快照，后台定时清理残留。
+- 新增只读 `/share/<token>` 页面和 `noindex` 保护；760px 以下任务区修复为单列，分享底栏在桌面与手机均无横向溢出或元素重叠。
+- 本地语法/SFC/最终前端构建通过（626 模块）；生产后端分享与文件专项测试 `10 passed`。
+- 前后端源码、测试和前端资源已部署；资源为 `index-BQ24rMrV.js`、`index-DpUFwuYa.css` 和 `answerChartRuntime-CvBwvmlO.js`，哈希资源先发布、`index.html` 最后覆盖。
+- `hermes-gateway` 重启一次，nginx 未修改或 reload；最终 gateway/nginx active，首页与 `/health` 为 `200`，未登录 `/api/auth/me` 为 `401`，公开无效分享为 `410`，新进程无 error 日志。
+- 未修改非 Git 配置或数据，未产生非 Git backup；代码和文档保持未提交，未执行 commit/push。
+- 详见前后端 `docs/releases/2026-07-29-对话选择分享与只读公开页-v1.zh-CN.md`。
+
+## 2026-07-29：工作面板生成文件下载链接（✅ 已部署）
+
+- Agent 工作面板在“任务资源”下方新增“生成文件”区域，汇总当前任务全部对话轮次的结构化 artifact；实时事件、轮询恢复和历史会话均会更新列表，切换或新建任务时同步切换。
+- 生成文件按 artifact ID 去重并全部显示为直接下载链接，不复用回答卡片或打开预览；下载地址继续受既有 artifact 路径白名单约束，文件较多时区域内部滚动。
+- 本次唯一一次前端构建通过（623 个模块）；新资源为 `index-BOZ851k1.js` / `index-jCgif73L.css`，按哈希资源优先、`index.html` 最后发布。
+- gateway 未重启，nginx 未修改或 reload；最终两服务 active，首页/health/auth 为 200/200/401，新 JS/CSS 为 200 且 MIME 正确，生产浏览器加载新资源且控制台无 warning/error。
+- 未修改非 Git 配置、凭据或运行数据，未产生非 Git backup；源码和文档保持未提交，未执行 commit/push。
+- 详见前端 `docs/releases/2026-07-29-工作面板生成文件下载链接-v1.zh-CN.md`。
+
 ## 2026-07-29：三个超大入口拆分与审批协议统一（✅ 已部署）
 
 - `api_server.py` 的 Run 审批协议与路由迁入 `gateway/platforms/api_server_approval.py`；`App.vue` 的审批状态机迁入 `features/approval/useApprovalFlow.js`；`AdminApp.vue` 的模型管理状态、筛选分页和 CRUD 迁入 `features/admin/useModelManagement.js`。三个根入口保留原路由、模板和接口外观。
@@ -1194,6 +1225,7 @@ WorkBuddy 式「专家」= **配置模板**（非常驻 Agent，运行时按配�
 - 详见 `docs/releases/2026-07-02-自动化导出与专家排序修复-v1.zh-CN.md`。
 
 ---
+
 
 # 2026-07-22 用户级业务工作流 Skill
 

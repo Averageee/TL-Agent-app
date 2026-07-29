@@ -293,6 +293,8 @@ class TestRunStatus:
                 assert status["llm_output_recorded"] is True
                 assert status["usage"]["total_tokens"] == 6
                 assert status["last_event"] == "run.completed"
+                assert status["model"]
+                assert status["completed_at"] >= status["created_at"]
 
     @pytest.mark.asyncio
     async def test_status_reflects_explicit_session_id(self, adapter):
@@ -381,6 +383,8 @@ class TestRunEvents:
                 assert "Hello!" in body
                 assert '"llm_output": "Raw final answer"' in body
                 assert '"llm_output_recorded": true' in body
+                assert '"completed_at":' in body
+                assert '"model":' in body
 
     @pytest.mark.asyncio
     async def test_artifact_created_is_emitted_before_completed_and_persisted_in_status(
