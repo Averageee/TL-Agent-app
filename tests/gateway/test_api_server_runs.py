@@ -441,7 +441,7 @@ class TestRunEvents:
 
                 approval_resp = await cli.post(
                     f"/v1/runs/{run_id}/approval",
-                    json={"choice": "once"},
+                    json={"approval_id": "approval-missing", "choice": "once"},
                 )
                 assert approval_resp.status == 409
                 approval_data = await approval_resp.json()
@@ -451,26 +451,85 @@ class TestRunEvents:
                 }
 
     @pytest.mark.asyncio
-    async def test_approval_string_false_does_not_resolve_all(self, adapter):
-        """Quoted false must not fan out approval resolution across the queue."""
+    async def test_approval_response_requires_approval_id(self, adapter):
         app = _create_runs_app(adapter)
-        run_id = "run_bool_parse"
-        adapter._run_statuses[run_id] = {"run_id": run_id, "status": "running"}
+        run_id = "run_missing_approval_id"
+        adapter._run_statuses[run_id] = {
+            "run_id": run_id,
+            "status": "waiting_for_approval",
+            "owner": "test-user",
+        }
         adapter._run_approval_sessions[run_id] = "session-123"
 
         async with TestClient(TestServer(app)) as cli:
-            with patch("tools.approval.resolve_gateway_approval", return_value=1) as mock_resolve:
-                approval_resp = await cli.post(
-                    f"/v1/runs/{run_id}/approval",
-                    json={"choice": "once", "all": "false"},
-                )
+            approval_resp = await cli.post(
+                f"/v1/runs/{run_id}/approval",
+                json={"choice": "once"},
+            )
+            body = await approval_resp.json()
 
-        assert approval_resp.status == 200
-        mock_resolve.assert_called_once_with(
-            "session-123",
-            "once",
-            resolve_all=False,
-        )
+        assert approval_resp.status == 400
+        assert body["error"]["code"] == "invalid_approval_id"
+
+    @pytest.mark.asyncio
+    async def test_concurrent_approvals_resolve_exact_ids_and_preserve_queue(self, adapter):
+        from tools.approval import _ApprovalEntry, _gateway_queues
+
+        app = _create_runs_app(adapter)
+        run_id = "run_concurrent_approvals"
+        session_key = "approval-run-concurrent"
+        first_event = {
+            "approval_id": "approval-first",
+            "tool": "read_file",
+            "choices": ["once", "session", "deny"],
+        }
+        second_event = {
+            "approval_id": "approval-second",
+            "tool": "read_file",
+            "choices": ["once", "session", "deny"],
+        }
+        first = _ApprovalEntry(dict(first_event))
+        second = _ApprovalEntry(dict(second_event))
+        _gateway_queues[session_key] = [first, second]
+        adapter._run_approval_sessions[run_id] = session_key
+        adapter._run_streams[run_id] = asyncio.Queue()
+        adapter._run_statuses[run_id] = {
+            "run_id": run_id,
+            "status": "waiting_for_approval",
+            "owner": "test-user",
+            "pending_approval": first_event,
+            "pending_approvals": [first_event, second_event],
+        }
+        try:
+            async with TestClient(TestServer(app)) as cli:
+                second_response = await cli.post(
+                    f"/v1/runs/{run_id}/approval",
+                    json={"approval_id": "approval-second", "choice": "deny"},
+                )
+                second_body = await second_response.json()
+
+                assert second_response.status == 200
+                assert second_body["approval_id"] == "approval-second"
+                assert not first.event.is_set()
+                assert second.event.is_set()
+                assert adapter._run_statuses[run_id]["pending_approval"]["approval_id"] == "approval-first"
+                responded = adapter._run_streams[run_id].get_nowait()
+                assert responded["approval_id"] == "approval-second"
+
+                first_response = await cli.post(
+                    f"/v1/runs/{run_id}/approval",
+                    json={"approval_id": "approval-first", "choice": "once"},
+                )
+                first_body = await first_response.json()
+
+            assert first_response.status == 200
+            assert first_body["approval_id"] == "approval-first"
+            assert first.event.is_set()
+            assert adapter._run_statuses[run_id]["status"] == "running"
+            assert adapter._run_statuses[run_id]["pending_approval"] is None
+            assert adapter._run_statuses[run_id]["pending_approvals"] == []
+        finally:
+            _gateway_queues.pop(session_key, None)
 
     @pytest.mark.asyncio
     async def test_approval_ack_resolves_matching_pending_delivery(self, adapter):

@@ -156,6 +156,47 @@ class TestBlockingGatewayApproval:
         assert not e2.event.is_set()
         assert len(_gateway_queues[session_key]) == 1
 
+    def test_resolve_by_id_does_not_resolve_another_pending_request(self):
+        from tools.approval import (
+            resolve_gateway_approval,
+            _ApprovalEntry, _gateway_queues,
+        )
+        session_key = "test-by-id"
+        first = _ApprovalEntry({"approval_id": "approval-first", "command": "first"})
+        second = _ApprovalEntry({"approval_id": "approval-second", "command": "second"})
+        _gateway_queues[session_key] = [first, second]
+
+        count = resolve_gateway_approval(
+            session_key,
+            "deny",
+            approval_id="approval-second",
+        )
+
+        assert count == 1
+        assert not first.event.is_set()
+        assert second.event.is_set()
+        assert second.result == "deny"
+        assert _gateway_queues[session_key] == [first]
+
+    def test_resolve_by_unknown_id_leaves_queue_unchanged(self):
+        from tools.approval import (
+            resolve_gateway_approval,
+            _ApprovalEntry, _gateway_queues,
+        )
+        session_key = "test-missing-id"
+        entry = _ApprovalEntry({"approval_id": "approval-existing"})
+        _gateway_queues[session_key] = [entry]
+
+        count = resolve_gateway_approval(
+            session_key,
+            "once",
+            approval_id="approval-missing",
+        )
+
+        assert count == 0
+        assert not entry.event.is_set()
+        assert _gateway_queues[session_key] == [entry]
+
     def test_unregister_signals_all_entries(self):
         """unregister_gateway_notify signals all waiting entries to prevent hangs."""
         from tools.approval import (

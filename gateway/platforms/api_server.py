@@ -64,6 +64,7 @@ from gateway.platforms.base import (
     SendResult,
     is_network_accessible,
 )
+from gateway.platforms.api_server_approval import RunApprovalMixin
 
 logger = logging.getLogger(__name__)
 
@@ -798,7 +799,7 @@ except Exception:  # pragma: no cover - scanner is optional hardening
     _scan_cron_prompt = None
 
 
-class APIServerAdapter(BasePlatformAdapter):
+class APIServerAdapter(RunApprovalMixin, BasePlatformAdapter):
     """
     OpenAI-compatible HTTP API server adapter.
 
@@ -834,6 +835,7 @@ class APIServerAdapter(BasePlatformAdapter):
         self._active_run_tasks: Dict[str, "asyncio.Task"] = {}
         # Pollable run status for dashboards and external control-plane UIs.
         self._run_statuses: Dict[str, Dict[str, Any]] = {}
+        self._run_status_lock = threading.RLock()
         self._dashboard_metrics_lock = threading.Lock()
         # Active approval session key for each run_id.  The approval core
         # resolves requests by session key, while API clients address the
@@ -9038,28 +9040,12 @@ FETCH FIRST 10001 ROWS ONLY
                 self._active_run_agents[run_id] = agent
 
                 def _approval_notify(approval_data: Dict[str, Any]) -> bool:
-                    event = dict(approval_data or {})
-                    event.update({
-                        "event": "approval.request",
-                        "run_id": run_id,
-                        "timestamp": time.time(),
-                        "choices": (
-                            ["once", "session", "always", "deny"]
-                            if event.get("allow_permanent", True)
-                            else ["once", "session", "deny"]
-                        ),
-                    })
-                    self._set_run_status(
+                    return self._publish_run_approval(
                         run_id,
-                        "waiting_for_approval",
-                        last_event="approval.request",
-                        pending_approval=event,
+                        loop,
+                        q,
+                        approval_data,
                     )
-                    try:
-                        loop.call_soon_threadsafe(q.put_nowait, event)
-                    except Exception:
-                        pass
-                    return True
 
                 def _run_sync():
                     # prompt 组装(含 cron 框架/技能/脚本注入)放进 executor,
@@ -9494,18 +9480,19 @@ FETCH FIRST 10001 ROWS ONLY
 
     def _set_run_status(self, run_id: str, status: str, **fields: Any) -> Dict[str, Any]:
         """Update pollable run status without exposing private agent objects."""
-        now = time.time()
-        current = self._run_statuses.get(run_id, {})
-        current.update({
-            "object": "hermes.run",
-            "run_id": run_id,
-            "status": status,
-            "updated_at": now,
-        })
-        current.setdefault("created_at", fields.pop("created_at", now))
-        current.update(fields)
-        self._run_statuses[run_id] = current
-        return current
+        with self._run_status_lock:
+            now = time.time()
+            current = self._run_statuses.get(run_id, {})
+            current.update({
+                "object": "hermes.run",
+                "run_id": run_id,
+                "status": status,
+                "updated_at": now,
+            })
+            current.setdefault("created_at", fields.pop("created_at", now))
+            current.update(fields)
+            self._run_statuses[run_id] = current
+            return current
 
     @staticmethod
     def _tool_result_artifacts(result: Any) -> List[Dict[str, Any]]:
@@ -9641,16 +9628,12 @@ FETCH FIRST 10001 ROWS ONLY
                 self._capture_run_artifacts(run_id, kwargs.get("result"))
                 current = self._run_statuses.get(run_id, {})
                 completed_status = current.get("status", "running")
-                completed_fields: Dict[str, Any] = {}
-                pending = current.get("pending_approval")
-                pending_tool = str((pending or {}).get("tool") or "") if isinstance(pending, dict) else ""
-                if (
-                    completed_status == "waiting_for_approval"
-                    and isinstance(pending, dict)
-                    and (not pending_tool or pending_tool == tool_name)
-                ):
-                    completed_status = "running"
-                    completed_fields["pending_approval"] = None
+                completed_approval_id = self._reconcile_run_approval_after_tool(
+                    run_id,
+                    tool_name or "",
+                )
+                current = self._run_statuses.get(run_id, {})
+                completed_status = current.get("status", completed_status)
                 workflow_candidate = current.get("business_workflow_candidate")
                 tool_calls = list(current.get("tool_calls") or [])
                 for item in reversed(tool_calls):
@@ -9666,7 +9649,6 @@ FETCH FIRST 10001 ROWS ONLY
                     completed_status,
                     active_tool=None,
                     tool_calls=tool_calls[-8:],
-                    **completed_fields,
                 )
                 _append_activity(
                     "tool",
@@ -9804,6 +9786,7 @@ FETCH FIRST 10001 ROWS ONLY
                     "duration": round(kwargs.get("duration", 0), 3),
                     "error": kwargs.get("is_error", False),
                     "error_detail": error_detail,
+                    "approval_id": completed_approval_id,
                     "workflow_candidate": workflow_candidate,
                 })
             elif event_type == "reasoning.available":
@@ -10332,28 +10315,12 @@ FETCH FIRST 10001 ROWS ONLY
                 self._set_run_status(run_id, "running")
 
                 def _approval_notify(approval_data: Dict[str, Any]) -> bool:
-                    event = dict(approval_data or {})
-                    event.update({
-                        "event": "approval.request",
-                        "run_id": run_id,
-                        "timestamp": time.time(),
-                        "choices": (
-                            ["once", "session", "always", "deny"]
-                            if event.get("allow_permanent", True)
-                            else ["once", "session", "deny"]
-                        ),
-                    })
-                    self._set_run_status(
+                    return self._publish_run_approval(
                         run_id,
-                        "waiting_for_approval",
-                        last_event="approval.request",
-                        pending_approval=event,
+                        loop,
+                        q,
+                        approval_data,
                     )
-                    try:
-                        loop.call_soon_threadsafe(q.put_nowait, event)
-                    except Exception:
-                        pass
-                    return True
 
                 def _run_sync():
                     from gateway.session_context import clear_session_vars, set_session_vars
@@ -10679,164 +10646,6 @@ FETCH FIRST 10001 ROWS ONLY
 
         return response
 
-
-    async def _handle_run_approval(self, request: "web.Request") -> "web.Response":
-        """POST /v1/runs/{run_id}/approval — resolve a pending run approval."""
-        auth_err = self._check_auth(request)
-        if auth_err:
-            return auth_err
-
-        run_id = request.match_info["run_id"]
-        status = self._run_statuses.get(run_id)
-        if status is None:
-            return web.json_response(
-                _openai_error(f"Run not found: {run_id}", code="run_not_found"),
-                status=404,
-            )
-        _owner, owner_err = self._require_run_owner(request, status)
-        if owner_err is not None:
-            return owner_err
-
-        try:
-            body = await request.json()
-        except Exception:
-            return web.json_response(_openai_error("Invalid JSON"), status=400)
-
-        raw_choice = str(body.get("choice", "")).strip().lower()
-        aliases = {"approve": "once", "approved": "once", "allow": "once"}
-        choice = aliases.get(raw_choice, raw_choice)
-        allowed = {"once", "session", "always", "deny"}
-        if choice not in allowed:
-            return web.json_response(
-                _openai_error(
-                    "Invalid approval choice; expected one of: once, session, always, deny",
-                    code="invalid_approval_choice",
-                ),
-                status=400,
-            )
-
-        approval_session_key = self._run_approval_sessions.get(run_id)
-        if not approval_session_key:
-            return web.json_response(
-                _openai_error(
-                    f"Run has no active approval session: {run_id}",
-                    code="approval_not_active",
-                ),
-                status=409,
-            )
-
-        resolve_all = (
-            _coerce_request_bool(body.get("all"), default=False)
-            or _coerce_request_bool(body.get("resolve_all"), default=False)
-        )
-        try:
-            from tools.approval import resolve_gateway_approval
-
-            resolved = resolve_gateway_approval(
-                approval_session_key,
-                choice,
-                resolve_all=resolve_all,
-            )
-        except Exception as exc:
-            logger.exception("[api_server] approval resolution failed for run %s", run_id)
-            return web.json_response(_openai_error(str(exc)), status=500)
-
-        if resolved <= 0:
-            return web.json_response(
-                _openai_error(
-                    f"Run has no pending approval: {run_id}",
-                    code="approval_not_pending",
-                ),
-                status=409,
-            )
-
-        self._set_run_status(
-            run_id,
-            "running",
-            last_event="approval.responded",
-            pending_approval=None,
-        )
-        q = self._run_streams.get(run_id)
-        if q is not None:
-            try:
-                q.put_nowait({
-                    "event": "approval.responded",
-                    "run_id": run_id,
-                    "timestamp": time.time(),
-                    "choice": choice,
-                    "resolved": resolved,
-                })
-            except Exception:
-                pass
-
-        return web.json_response({
-            "object": "hermes.run.approval_response",
-            "run_id": run_id,
-            "choice": choice,
-            "resolved": resolved,
-        })
-
-    async def _handle_run_approval_ack(self, request: "web.Request") -> "web.Response":
-        """POST /v1/runs/{run_id}/approval/ack — confirm client delivery."""
-        auth_err = self._check_auth(request)
-        if auth_err:
-            return auth_err
-
-        run_id = request.match_info["run_id"]
-        status = self._run_statuses.get(run_id)
-        if status is None:
-            return web.json_response(
-                _openai_error(f"Run not found: {run_id}", code="run_not_found"),
-                status=404,
-            )
-        _owner, owner_err = self._require_run_owner(request, status)
-        if owner_err is not None:
-            return owner_err
-
-        try:
-            body = await request.json()
-        except Exception:
-            return web.json_response(_openai_error("Invalid JSON"), status=400)
-        approval_id = str(body.get("approval_id") or "").strip()
-        if not approval_id:
-            return web.json_response(
-                _openai_error("approval_id is required", code="invalid_approval_id"),
-                status=400,
-            )
-
-        approval_session_key = self._run_approval_sessions.get(run_id)
-        if not approval_session_key:
-            return web.json_response(
-                _openai_error(
-                    f"Run has no active approval session: {run_id}",
-                    code="approval_not_active",
-                ),
-                status=409,
-            )
-        try:
-            from tools.approval import acknowledge_gateway_approval
-
-            acknowledged = acknowledge_gateway_approval(
-                approval_session_key,
-                approval_id,
-            )
-        except Exception as exc:
-            logger.exception("[api_server] approval ACK failed for run %s", run_id)
-            return web.json_response(_openai_error(str(exc)), status=500)
-        if not acknowledged:
-            return web.json_response(
-                _openai_error(
-                    f"Run has no matching pending approval: {run_id}",
-                    code="approval_not_pending",
-                ),
-                status=409,
-            )
-        return web.json_response({
-            "object": "hermes.run.approval_ack",
-            "run_id": run_id,
-            "approval_id": approval_id,
-            "acknowledged": True,
-        })
 
     async def _handle_stop_run(self, request: "web.Request") -> "web.Response":
         """POST /v1/runs/{run_id}/stop — interrupt a running agent."""

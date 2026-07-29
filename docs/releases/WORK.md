@@ -1,5 +1,15 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-29：三个超大入口拆分与审批协议统一（✅ 已部署）
+
+- `api_server.py` 的 Run 审批协议与路由迁入 `gateway/platforms/api_server_approval.py`；`App.vue` 的审批状态机迁入 `features/approval/useApprovalFlow.js`；`AdminApp.vue` 的模型管理状态、筛选分页和 CRUD 迁入 `features/admin/useModelManagement.js`。三个根入口保留原路由、模板和接口外观。
+- Web 审批响应现在必须提交 `approval_id`，后端按 ID 精确解析队列；请求、ACK、`approval.responded`、Run 状态和工具完成清理携带同一 ID，不再按 FIFO 或工具名猜测。
+- 并发审批进入显式队列，Run 状态返回 `pending_approvals` 并保留首项兼容字段；前端逐项展示和 ACK，只渲染产品允许且后端 `choices` 同时允许的操作。
+- 本地 Python `py_compile` 与前端最终构建通过（623 个模块）；生产 `py_compile`、底层审批套件 26 项和本次协议/并发/ACK/清理专项 5 项通过。三文件整组测试中的既有 Run 启动用例会在 mock 退出后触发真实 Provider，未将该整组记为通过。
+- 前后端源码和前端哈希资源已部署；资源按哈希文件优先、`index.html` 最后发布，gateway 实际重启一次，nginx 未修改或 reload。
+- 未修改非 Git 配置、凭据或运行数据，未产生非 Git backup；源码、测试和文档保持未提交，未执行 commit/push。
+- 详见 `docs/releases/2026-07-29-超大入口拆分与审批协议统一-v1.zh-CN.md` 与前端同日 release。
+
 ## 2026-07-28：文件生成与审批等待优化（✅ 已部署）
 
 - 部署后发现生产 `api_server` 显式工具白名单过滤了归属通用 `file` 的 `artifact_create`；已新增独立 `artifacts` 工具集，并在所有网页 Run 完成平台/专家工具链收窄后强制保留，最终模型 Schema 探针确认可见。

@@ -730,13 +730,14 @@ def unregister_gateway_notify(session_key: str) -> None:
 
 
 def resolve_gateway_approval(session_key: str, choice: str,
-                             resolve_all: bool = False) -> int:
+                             resolve_all: bool = False,
+                             approval_id: str = "") -> int:
     """Called by the gateway's /approve or /deny handler to unblock
     waiting agent thread(s).
 
-    When *resolve_all* is True every pending approval in the session is
-    resolved at once (``/approve all``).  Otherwise only the oldest one
-    is resolved (FIFO).
+    When *approval_id* is provided, only that exact request is resolved.
+    Otherwise *resolve_all* resolves every pending request and the default
+    behavior remains FIFO for CLI ``/approve`` and ``/deny`` commands.
 
     Returns the number of approvals resolved (0 means nothing was pending).
     """
@@ -744,7 +745,19 @@ def resolve_gateway_approval(session_key: str, choice: str,
         queue = _gateway_queues.get(session_key)
         if not queue:
             return 0
-        if resolve_all:
+        if approval_id:
+            target_index = next(
+                (
+                    index
+                    for index, entry in enumerate(queue)
+                    if str(entry.data.get("approval_id") or "") == approval_id
+                ),
+                None,
+            )
+            if target_index is None:
+                return 0
+            targets = [queue.pop(target_index)]
+        elif resolve_all:
             targets = list(queue)
             queue.clear()
         else:
@@ -759,6 +772,23 @@ def resolve_gateway_approval(session_key: str, choice: str,
                 _session_denied_tools.setdefault(session_key, set()).add("execute_code")
         entry.event.set()
     return len(targets)
+
+
+def list_gateway_approvals(session_key: str) -> list[dict]:
+    """Return snapshots of pending approvals in their queue order."""
+    with _lock:
+        return [dict(entry.data) for entry in _gateway_queues.get(session_key, [])]
+
+
+def is_gateway_approval_pending(session_key: str, approval_id: str) -> bool:
+    """Return whether one exact approval request is still waiting."""
+    if not approval_id:
+        return False
+    with _lock:
+        return any(
+            str(entry.data.get("approval_id") or "") == approval_id
+            for entry in _gateway_queues.get(session_key, [])
+        )
 
 
 def acknowledge_gateway_approval(session_key: str, approval_id: str) -> bool:

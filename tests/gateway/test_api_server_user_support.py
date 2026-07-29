@@ -565,6 +565,8 @@ async def test_read_file_completion_clears_matching_pending_approval(adapter):
         "owner": "u1001",
         "pending_approval": {"tool": "read_file", "approval_id": "approval-read"},
     }
+    adapter._run_approval_sessions[run_id] = "approval-session-read"
+    adapter._run_streams[run_id] = asyncio.Queue()
     callback = adapter._make_run_event_callback(run_id, asyncio.get_running_loop())
 
     callback("tool.completed", tool_name="read_file", result='{"content":"ok"}', is_error=False)
@@ -572,6 +574,10 @@ async def test_read_file_completion_clears_matching_pending_approval(adapter):
     status = adapter._run_statuses[run_id]
     assert status["status"] == "running"
     assert status["pending_approval"] is None
+    assert status["pending_approvals"] == []
+    await asyncio.sleep(0)
+    event = adapter._run_streams[run_id].get_nowait()
+    assert event["approval_id"] == "approval-read"
 
 
 def test_business_workflow_candidates_are_capped_per_user(adapter):
