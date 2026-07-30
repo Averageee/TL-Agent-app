@@ -30,10 +30,11 @@ _MOD = "gateway.platforms.api_server"
 SAMPLE_JOB = {
     "id": "aabbccddeeff",
     "name": "test-job",
-    "schedule": "*/5 * * * *",
+    "schedule": "*/30 * * * *",
     "prompt": "do something",
     "deliver": "local",
     "enabled": True,
+    "owner": "u1001",
 }
 
 VALID_JOB_ID = "aabbccddeeff"
@@ -67,12 +68,16 @@ def _create_app(adapter: APIServerAdapter) -> web.Application:
 
 @pytest.fixture
 def adapter():
-    return _make_adapter()
+    instance = _make_adapter()
+    instance._current_web_user_id_or_error = MagicMock(return_value=("u1001", None))
+    return instance
 
 
 @pytest.fixture
 def auth_adapter():
-    return _make_adapter(api_key="sk-secret")
+    instance = _make_adapter(api_key="sk-secret")
+    instance._current_web_user_id_or_error = MagicMock(return_value=("u1001", None))
+    return instance
 
 
 # ---------------------------------------------------------------------------
@@ -149,7 +154,7 @@ class TestCreateJob:
             ):
                 resp = await cli.post("/api/jobs", json={
                     "name": "test-job",
-                    "schedule": "*/5 * * * *",
+                    "schedule": "*/30 * * * *",
                     "prompt": "do something",
                 }, headers={
                     "X-Forwarded-For": "203.0.113.11",
@@ -161,7 +166,7 @@ class TestCreateJob:
                 mock_create.assert_called_once()
                 call_kwargs = mock_create.call_args[1]
                 assert call_kwargs["name"] == "test-job"
-                assert call_kwargs["schedule"] == "*/5 * * * *"
+                assert call_kwargs["schedule"] == "*/30 * * * *"
                 assert call_kwargs["prompt"] == "do something"
                 assert call_kwargs["origin"]["platform"] == "api_server"
                 assert call_kwargs["origin"]["chat_id"] == "api"
@@ -175,7 +180,7 @@ class TestCreateJob:
         async with TestClient(TestServer(app)) as cli:
             with patch(f"{_MOD}._CRON_AVAILABLE", True):
                 resp = await cli.post("/api/jobs", json={
-                    "schedule": "*/5 * * * *",
+                    "schedule": "*/30 * * * *",
                     "prompt": "do something",
                 })
                 assert resp.status == 400
@@ -190,7 +195,7 @@ class TestCreateJob:
             with patch(f"{_MOD}._CRON_AVAILABLE", True):
                 resp = await cli.post("/api/jobs", json={
                     "name": "x" * 201,
-                    "schedule": "*/5 * * * *",
+                    "schedule": "*/30 * * * *",
                 })
                 assert resp.status == 400
                 data = await resp.json()
@@ -204,7 +209,7 @@ class TestCreateJob:
             with patch(f"{_MOD}._CRON_AVAILABLE", True):
                 resp = await cli.post("/api/jobs", json={
                     "name": "test-job",
-                    "schedule": "*/5 * * * *",
+                    "schedule": "*/30 * * * *",
                     "prompt": "x" * 5001,
                 })
                 assert resp.status == 400
@@ -219,7 +224,7 @@ class TestCreateJob:
             with patch(f"{_MOD}._CRON_AVAILABLE", True):
                 resp = await cli.post("/api/jobs", json={
                     "name": "test-job",
-                    "schedule": "*/5 * * * *",
+                    "schedule": "*/30 * * * *",
                     "repeat": 0,
                 })
                 assert resp.status == 400
@@ -260,7 +265,8 @@ class TestGetJob:
                 assert resp.status == 200
                 data = await resp.json()
                 assert data["job"] == SAMPLE_JOB
-                mock_get.assert_called_once_with(VALID_JOB_ID)
+                assert mock_get.call_count == 2
+                assert all(call.args == (VALID_JOB_ID,) for call in mock_get.call_args_list)
 
     @pytest.mark.asyncio
     async def test_get_job_not_found(self, adapter):
@@ -326,6 +332,8 @@ class TestUpdateJob:
             with patch(
                 f"{_MOD}._CRON_AVAILABLE", True
             ), patch(
+                f"{_MOD}._cron_get", return_value={**SAMPLE_JOB, "schedule": {"kind": "cron", "expr": "0 9 * * *"}}
+            ), patch(
                 f"{_MOD}._cron_update", mock_update
             ):
                 resp = await cli.patch(
@@ -352,12 +360,16 @@ class TestUpdateJob:
             with patch(
                 f"{_MOD}._CRON_AVAILABLE", True
             ), patch(
+                f"{_MOD}._cron_get", return_value={**SAMPLE_JOB, "schedule": {"kind": "cron", "expr": "0 9 * * *"}}
+            ), patch(
                 f"{_MOD}._cron_update", mock_update
             ):
                 resp = await cli.patch(
                     f"/api/jobs/{VALID_JOB_ID}",
                     json={
                         "name": "new-name",
+                        "enabled": False,
+                        "deliver": "telegram",
                         "evil_field": "malicious",
                         "__proto__": "hack",
                     },
@@ -366,6 +378,8 @@ class TestUpdateJob:
                 call_args = mock_update.call_args
                 sanitized = call_args[0][1]
                 assert "name" in sanitized
+                assert "enabled" not in sanitized
+                assert "deliver" not in sanitized
                 assert "evil_field" not in sanitized
                 assert "__proto__" not in sanitized
 
@@ -374,7 +388,9 @@ class TestUpdateJob:
         """PATCH /api/jobs/{id} with only unknown fields returns 400."""
         app = _create_app(adapter)
         async with TestClient(TestServer(app)) as cli:
-            with patch(f"{_MOD}._CRON_AVAILABLE", True):
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value={**SAMPLE_JOB, "schedule": {"kind": "cron", "expr": "0 9 * * *"}}
+            ):
                 resp = await cli.patch(
                     f"/api/jobs/{VALID_JOB_ID}",
                     json={"evil_field": "malicious"},
@@ -382,6 +398,57 @@ class TestUpdateJob:
                 assert resp.status == 400
                 data = await resp.json()
                 assert "No valid fields" in data["error"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("payload", [{"name": "   "}, {"prompt": ""}])
+    async def test_update_job_requires_nonempty_visible_fields(self, adapter, payload):
+        app = _create_app(adapter)
+        mock_update = MagicMock(return_value=SAMPLE_JOB)
+        existing = {**SAMPLE_JOB, "schedule": {"kind": "cron", "expr": "0 9 * * *"}}
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value=existing
+            ), patch(f"{_MOD}._cron_update", mock_update):
+                resp = await cli.patch(f"/api/jobs/{VALID_JOB_ID}", json=payload)
+                assert resp.status == 400
+                mock_update.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_update_job_rejects_completed_job(self, adapter):
+        app = _create_app(adapter)
+        mock_update = MagicMock(return_value=SAMPLE_JOB)
+        completed = {**SAMPLE_JOB, "state": "completed", "schedule": {"kind": "once"}}
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value=completed
+            ), patch(f"{_MOD}._cron_update", mock_update):
+                resp = await cli.patch(
+                    f"/api/jobs/{VALID_JOB_ID}",
+                    json={"name": "new-name"},
+                )
+                assert resp.status == 409
+                mock_update.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_update_job_resets_repeat_when_schedule_kind_changes(self, adapter):
+        app = _create_app(adapter)
+        existing = {
+            **SAMPLE_JOB,
+            "schedule": {"kind": "once", "run_at": "2026-08-01T09:00:00+08:00"},
+            "repeat": {"times": 1, "completed": 0},
+        }
+        mock_update = MagicMock(return_value={**existing, "schedule": {"kind": "cron"}})
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value=existing
+            ), patch(f"{_MOD}._cron_update", mock_update):
+                resp = await cli.patch(
+                    f"/api/jobs/{VALID_JOB_ID}",
+                    json={"schedule": "0 9 * * *"},
+                )
+                assert resp.status == 200
+                updates = mock_update.call_args.args[1]
+                assert updates["repeat"] == {"times": None, "completed": 0}
 
 
 # ---------------------------------------------------------------------------
@@ -397,6 +464,8 @@ class TestDeleteJob:
         async with TestClient(TestServer(app)) as cli:
             with patch(
                 f"{_MOD}._CRON_AVAILABLE", True
+            ), patch(
+                f"{_MOD}._cron_get", return_value=SAMPLE_JOB
             ), patch(
                 f"{_MOD}._cron_remove", mock_remove
             ):
@@ -436,6 +505,8 @@ class TestPauseJob:
             with patch(
                 f"{_MOD}._CRON_AVAILABLE", True
             ), patch(
+                f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+            ), patch(
                 f"{_MOD}._cron_pause", mock_pause
             ):
                 resp = await cli.post(f"/api/jobs/{VALID_JOB_ID}/pause")
@@ -461,6 +532,8 @@ class TestResumeJob:
             with patch(
                 f"{_MOD}._CRON_AVAILABLE", True
             ), patch(
+                f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+            ), patch(
                 f"{_MOD}._cron_resume", mock_resume
             ):
                 resp = await cli.post(f"/api/jobs/{VALID_JOB_ID}/resume")
@@ -485,6 +558,8 @@ class TestRunJob:
         async with TestClient(TestServer(app)) as cli:
             with patch(
                 f"{_MOD}._CRON_AVAILABLE", True
+            ), patch(
+                f"{_MOD}._cron_get", return_value=SAMPLE_JOB
             ), patch(
                 f"{_MOD}._cron_trigger", mock_trigger
             ):
@@ -584,6 +659,8 @@ class TestCronUnavailable:
 
         async with TestClient(TestServer(app)) as cli:
             with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+            ), patch(
                 f"{_MOD}._cron_pause", _plain_pause
             ):
                 resp = await cli.post(f"/api/jobs/{VALID_JOB_ID}/pause")
@@ -626,6 +703,8 @@ class TestCronUnavailable:
 
         async with TestClient(TestServer(app)) as cli:
             with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value={**SAMPLE_JOB, "schedule": {"kind": "cron", "expr": "0 9 * * *"}}
+            ), patch(
                 f"{_MOD}._cron_update", _plain_update
             ):
                 resp = await cli.patch(
@@ -727,7 +806,7 @@ class TestCronPromptScanParity:
             ):
                 resp = await cli.post("/api/jobs", json={
                     "name": "health-check",
-                    "schedule": "every 5m",
+                    "schedule": "every 30m",
                     "prompt": self.MALICIOUS_PROMPT,
                 })
                 assert resp.status == 400
@@ -746,7 +825,7 @@ class TestCronPromptScanParity:
             ):
                 resp = await cli.post("/api/jobs", json={
                     "name": "digest",
-                    "schedule": "every 5m",
+                    "schedule": "every 30m",
                     "prompt": self.BENIGN_PROMPT,
                 })
                 assert resp.status == 200
@@ -761,6 +840,8 @@ class TestCronPromptScanParity:
         mock_update = MagicMock(return_value=SAMPLE_JOB)
         async with TestClient(TestServer(app)) as cli:
             with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value={**SAMPLE_JOB, "schedule": {"kind": "cron", "expr": "0 9 * * *"}}
+            ), patch(
                 f"{_MOD}._cron_update", mock_update
             ):
                 resp = await cli.patch(f"/api/jobs/{VALID_JOB_ID}", json={
@@ -778,6 +859,8 @@ class TestCronPromptScanParity:
         mock_update = MagicMock(return_value=SAMPLE_JOB)
         async with TestClient(TestServer(app)) as cli:
             with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value={**SAMPLE_JOB, "schedule": {"kind": "cron", "expr": "0 9 * * *"}}
+            ), patch(
                 f"{_MOD}._cron_update", mock_update
             ):
                 resp = await cli.patch(f"/api/jobs/{VALID_JOB_ID}", json={

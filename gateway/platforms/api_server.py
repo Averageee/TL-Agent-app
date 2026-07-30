@@ -8546,16 +8546,12 @@ FETCH FIRST 10001 ROWS ONLY
     # ------------------------------------------------------------------
 
     _JOB_ID_RE = __import__("re").compile(r"[a-f0-9]{12}")
-    # Allowed fields for update — prevents clients injecting arbitrary keys
+    # Web users may edit the same visible fields exposed by the automation form.
+    # Delivery, skills and execution state remain separate operations.
     _UPDATE_ALLOWED_FIELDS = {
         "name",
         "schedule",
         "prompt",
-        "deliver",
-        "skills",
-        "skill",
-        "repeat",
-        "enabled",
         "active_from",
         "active_until",
     }
@@ -8775,20 +8771,34 @@ FETCH FIRST 10001 ROWS ONLY
         if owner_err is not None:
             return owner_err
         try:
+            existing = _cron_get(job_id)
+            if not existing:
+                return web.json_response({"error": "Job not found"}, status=404)
+            if existing.get("state") == "completed":
+                return web.json_response(
+                    {"error": "Completed one-time jobs cannot be edited"}, status=409,
+                )
+
             body = await request.json()
             # Whitelist allowed fields to prevent arbitrary key injection
             sanitized = {k: v for k, v in body.items() if k in self._UPDATE_ALLOWED_FIELDS}
             if not sanitized:
                 return web.json_response({"error": "No valid fields to update"}, status=400)
-            # Validate lengths if present
-            if "name" in sanitized and len(sanitized["name"]) > self._MAX_NAME_LENGTH:
-                return web.json_response(
-                    {"error": f"Name must be ≤ {self._MAX_NAME_LENGTH} characters"}, status=400,
-                )
-            if "prompt" in sanitized and len(sanitized["prompt"]) > self._MAX_PROMPT_LENGTH:
-                return web.json_response(
-                    {"error": f"Prompt must be ≤ {self._MAX_PROMPT_LENGTH} characters"}, status=400,
-                )
+            if "name" in sanitized:
+                if not isinstance(sanitized["name"], str) or not sanitized["name"].strip():
+                    return web.json_response({"error": "Name is required"}, status=400)
+                sanitized["name"] = sanitized["name"].strip()
+                if len(sanitized["name"]) > self._MAX_NAME_LENGTH:
+                    return web.json_response(
+                        {"error": f"Name must be ≤ {self._MAX_NAME_LENGTH} characters"}, status=400,
+                    )
+            if "prompt" in sanitized:
+                if not isinstance(sanitized["prompt"], str) or not sanitized["prompt"].strip():
+                    return web.json_response({"error": "Prompt is required"}, status=400)
+                if len(sanitized["prompt"]) > self._MAX_PROMPT_LENGTH:
+                    return web.json_response(
+                        {"error": f"Prompt must be ≤ {self._MAX_PROMPT_LENGTH} characters"}, status=400,
+                    )
             if "schedule" in sanitized:
                 schedule = sanitized["schedule"]
                 if not isinstance(schedule, str) or not schedule.strip():
@@ -8797,6 +8807,14 @@ FETCH FIRST 10001 ROWS ONLY
                 schedule_error = self._validate_job_schedule(sanitized["schedule"])
                 if schedule_error:
                     return web.json_response({"error": schedule_error}, status=400)
+                parsed_schedule = _cron_parse_schedule(sanitized["schedule"])
+                existing_schedule = existing.get("schedule") or {}
+                existing_kind = existing_schedule.get("kind") if isinstance(existing_schedule, dict) else None
+                if parsed_schedule.get("kind") != existing_kind:
+                    sanitized["repeat"] = {
+                        "times": 1 if parsed_schedule.get("kind") == "once" else None,
+                        "completed": 0,
+                    }
             for field in ("active_from", "active_until"):
                 if field in sanitized:
                     normalized_date, date_err = self._normalize_job_active_date(sanitized.get(field), field)
@@ -8806,10 +8824,8 @@ FETCH FIRST 10001 ROWS ONLY
             active_from = sanitized.get("active_from")
             active_until = sanitized.get("active_until")
             if active_from is None and "active_from" not in sanitized:
-                existing = _cron_get(job_id) or {}
                 active_from = existing.get("active_from")
             if active_until is None and "active_until" not in sanitized:
-                existing = _cron_get(job_id) or {}
                 active_until = existing.get("active_until")
             if active_from and active_until and active_from > active_until:
                 return web.json_response({"error": "active_from must be <= active_until"}, status=400)
@@ -9460,8 +9476,26 @@ FETCH FIRST 10001 ROWS ONLY
     _MAX_CONCURRENT_RUNS = 10  # Prevent unbounded resource allocation
     _RUN_STREAM_TTL = 300  # seconds before orphaned runs are swept
     _RUN_STATUS_TTL = 3600  # seconds to retain terminal run status for polling
+    _RUN_RECOVERY_TTL = 30 * 24 * 60 * 60  # durable browser recovery window
     _WORKFLOW_CANDIDATE_TTL = 1800  # lightweight recipe candidates are intentionally short-lived
     _MAX_WORKFLOW_CANDIDATES_PER_USER = 3
+    _RUN_RECOVERY_FIELDS = frozenset({
+        "object",
+        "run_id",
+        "status",
+        "created_at",
+        "updated_at",
+        "completed_at",
+        "session_id",
+        "owner",
+        "model",
+        "output",
+        "llm_output",
+        "llm_output_recorded",
+        "error",
+        "artifacts",
+        "business_workflow_candidate",
+    })
 
     @classmethod
     def _final_llm_output(cls, result: Any) -> Tuple[str, bool]:
@@ -9481,6 +9515,70 @@ FETCH FIRST 10001 ROWS ONLY
                 return content, True
         return "", False
 
+    def _run_recovery_path(self, owner: str, run_id: str) -> Optional[Path]:
+        """Return an owner-scoped path for a generated run ID."""
+        if self._web_conv_user(owner) is None or not re.fullmatch(r"run_[a-f0-9]{32}", run_id):
+            return None
+        from hermes_constants import get_hermes_home
+
+        return get_hermes_home() / "web_run_results" / owner / f"{run_id}.json"
+
+    def _persist_terminal_run_status(self, status: Dict[str, Any]) -> None:
+        """Persist the minimal terminal projection needed after a browser leaves."""
+        if status.get("status") not in {"completed", "failed", "cancelled"}:
+            return
+        path = self._run_recovery_path(
+            str(status.get("owner") or ""),
+            str(status.get("run_id") or ""),
+        )
+        if path is None:
+            return
+        payload = {
+            key: status[key]
+            for key in self._RUN_RECOVERY_FIELDS
+            if key in status
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.parent.chmod(0o700)
+            path.parent.chmod(0o700)
+            cutoff = time.time() - self._RUN_RECOVERY_TTL
+            for candidate in path.parent.glob("run_*.json"):
+                try:
+                    if candidate != path and candidate.stat().st_mtime < cutoff:
+                        candidate.unlink()
+                except OSError:
+                    continue
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp.chmod(0o600)
+            tmp.replace(path)
+            path.chmod(0o600)
+        except (OSError, TypeError, ValueError):
+            logger.exception("[api_server] failed to persist recovery status for %s", status.get("run_id"))
+
+    def _load_terminal_run_status(self, owner: str, run_id: str) -> Optional[Dict[str, Any]]:
+        """Load an unexpired owner-scoped terminal status from disk."""
+        path = self._run_recovery_path(owner, run_id)
+        if path is None or not path.is_file():
+            return None
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                return None
+            if loaded.get("owner") != owner or loaded.get("run_id") != run_id:
+                return None
+            if loaded.get("status") not in {"completed", "failed", "cancelled"}:
+                return None
+            updated_at = float(loaded.get("updated_at") or 0)
+            if updated_at <= 0 or time.time() - updated_at > self._RUN_RECOVERY_TTL:
+                path.unlink(missing_ok=True)
+                return None
+            return loaded
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            logger.warning("[api_server] failed to load recovery status for %s", run_id, exc_info=True)
+            return None
+
     def _set_run_status(self, run_id: str, status: str, **fields: Any) -> Dict[str, Any]:
         """Update pollable run status without exposing private agent objects."""
         with self._run_status_lock:
@@ -9495,7 +9593,9 @@ FETCH FIRST 10001 ROWS ONLY
             current.setdefault("created_at", fields.pop("created_at", now))
             current.update(fields)
             self._run_statuses[run_id] = current
-            return current
+            snapshot = dict(current)
+        self._persist_terminal_run_status(snapshot)
+        return current
 
     @staticmethod
     def _tool_result_artifacts(result: Any) -> List[Dict[str, Any]]:
@@ -10591,10 +10691,15 @@ FETCH FIRST 10001 ROWS ONLY
         run_id = request.match_info["run_id"]
         status = self._run_statuses.get(run_id)
         if status is None:
-            return web.json_response(
-                _openai_error(f"Run not found: {run_id}", code="run_not_found"),
-                status=404,
-            )
+            owner, owner_err = self._current_web_user_id_or_error(request)
+            if owner_err is not None:
+                return owner_err
+            status = self._load_terminal_run_status(owner, run_id)
+            if status is None:
+                return web.json_response(
+                    _openai_error(f"Run not found: {run_id}", code="run_not_found"),
+                    status=404,
+                )
         _owner, owner_err = self._require_run_owner(request, status)
         if owner_err is not None:
             return owner_err

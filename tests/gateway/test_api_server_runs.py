@@ -334,6 +334,56 @@ class TestRunStatus:
         assert resp.status == 404
 
     @pytest.mark.asyncio
+    async def test_terminal_status_survives_memory_cleanup_for_owner(
+        self, adapter, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+        run_id = f"run_{'a' * 32}"
+        adapter._set_run_status(
+            run_id,
+            "queued",
+            owner="test-user",
+            session_id="web-recovery",
+        )
+        adapter._set_run_status(
+            run_id,
+            "completed",
+            output="durable answer",
+            completed_at=1234.0,
+            artifacts=[],
+        )
+        adapter._run_statuses.clear()
+
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            response = await cli.get(f"/v1/runs/{run_id}")
+            body = await response.json()
+
+        assert response.status == 200
+        assert body["status"] == "completed"
+        assert body["output"] == "durable answer"
+        assert body["session_id"] == "web-recovery"
+
+    @pytest.mark.asyncio
+    async def test_terminal_status_is_not_visible_to_another_owner(
+        self, adapter, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+        run_id = f"run_{'b' * 32}"
+        adapter._set_run_status(run_id, "queued", owner="test-user")
+        adapter._set_run_status(run_id, "completed", output="private")
+        adapter._run_statuses.clear()
+        adapter._require_web_session = MagicMock(
+            return_value=("other-user", {"employee_id": "other-user"}, None)
+        )
+
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            response = await cli.get(f"/v1/runs/{run_id}")
+
+        assert response.status == 404
+
+    @pytest.mark.asyncio
     async def test_status_requires_auth(self, auth_adapter):
         app = _create_runs_app(auth_adapter)
         async with TestClient(TestServer(app)) as cli:
@@ -384,7 +434,28 @@ class TestRunEvents:
                 assert '"llm_output": "Raw final answer"' in body
                 assert '"llm_output_recorded": true' in body
                 assert '"completed_at":' in body
-                assert '"model":' in body
+        assert '"model":' in body
+
+    @pytest.mark.asyncio
+    async def test_web_approval_waits_without_delivery_ack(self, adapter):
+        run_id = f"run_{'c' * 32}"
+        queue = asyncio.Queue()
+        adapter._run_statuses[run_id] = {
+            "run_id": run_id,
+            "status": "running",
+            "owner": "test-user",
+        }
+
+        result = adapter._publish_run_approval(
+            run_id,
+            asyncio.get_running_loop(),
+            queue,
+            {"approval_id": "approval-away", "tool": "execute_code"},
+        )
+
+        assert result == {"delivered": True, "require_ack": False}
+        assert adapter._run_statuses[run_id]["status"] == "waiting_for_approval"
+        assert (await queue.get())["approval_id"] == "approval-away"
 
     @pytest.mark.asyncio
     async def test_artifact_created_is_emitted_before_completed_and_persisted_in_status(

@@ -1,5 +1,38 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-30：前台知识库多选（✅ 已部署）
+
+- 新任务聊天框支持连续选择、取消和清除多个知识库，按钮显示已选数量，输入框上方按库展示可移除标签。
+- 新任务保留首个 `knowledgeBase` 对象兼容旧展示，同时保存完整 `knowledgeBases` 数组；专家/团绑定库与用户手选库继续合并去重后透传既有 `knowledge_bases` 接口。
+- 后端代码、检索接口和全局混合召回/Top K 算法未修改；任务创建后，本对话知识库范围保持固定。
+- 唯一一次前端构建通过（627 个模块）；新资源为 `index-BsBz4Uh_.js`、`index-BmiFy4cB.css` 和 `answerChartRuntime-CvBwvmlO.js`。
+- 前端源码、文档和哈希资源已部署；gateway 未重启，nginx 未修改或 reload。最终两服务 active，首页/health/auth 为 200/200/401，新 JS/CSS 为 200 且 MIME 正确。
+- 生产浏览器实际加载新资源，1280px 无横向溢出或控制台错误；因无生产登录态，未创建真实任务或执行登录后的多选点击。
+- 未修改非 Git 配置、凭据或用户数据，不产生非 Git backup；代码和文档保持未提交，未执行 commit/push。
+- 详见前端 `docs/releases/2026-07-30-前台知识库多选-v1.zh-CN.md`。
+
+## 2026-07-29：自动化任务编辑（✅ 已部署）
+
+- 自动化任务卡片新增编辑入口，复用创建表单修改名称、提示词、每日/星期、间隔、单次计划和生效日期范围；单次计划使用明确的北京时间日期时间并实时预览下次执行。
+- 更新保留原 Job ID、运行历史、暂停状态和已经触发的运行快照；已完成的一次性任务不可编辑，单次/循环切换会同步归一化重复次数。
+- 网页 PATCH 边界收紧为用户可见字段，继续执行工号隔离、提示词注入扫描、长度、日期和最小 30 分钟间隔校验。
+- 本地 Python 语法检查与唯一一次前端构建通过（627 个模块）；生产 `py_compile` 和自动化任务 API 专项测试 `44 passed`。
+- 前后端源码、测试和前端资源已部署；资源为 `index-D8cFrNG7.js`、`index-C_Al3oAN.css` 和 `answerChartRuntime-CvBwvmlO.js`，gateway 重启一次，nginx 未修改或 reload。
+- 最终两服务 active，首页/health/auth 为 200/200/401，新资源 200 且 MIME 正确，新进程无错误；生产浏览器桌面/手机无横向溢出或控制台错误，因无登录态未修改真实任务。
+- 未修改非 Git 配置、凭据或用户任务数据，不产生非 Git backup；代码和文档保持未提交，未执行 commit/push。
+- 详见前后端 `docs/releases/2026-07-29-自动化任务编辑-v1.zh-CN.md`。
+
+## 2026-07-29：前台后台运行与断线恢复（✅ 已部署）
+
+- 任务切换、功能页切换、浏览器后台、进入 `/admin`、刷新或关闭页面后，服务端 Run 继续执行；前台返回时按持久化 `runId` 恢复，已完成直接显示服务端完整答案，不重新补播逐字动画。
+- 终态 Run 的最小恢复投影按工号原子写入 `HERMES_HOME/web_run_results`，权限为 `0700/0700/0600`、保留 30 天；不保存推理或工具参数，跨工号不可读取。
+- 待审批任务在列表明确标记，离页后继续使用既有 60 秒人工审批窗口且不自动批准；任一任务运行期间禁止发起其他任务，不开放并行。
+- 本地 SFC/JS 语法检查与唯一一次前端构建通过（626 模块）；生产 `py_compile` 和 Run 整文件测试 `32/32` 通过。
+- 前后端源码、测试和前端资源已部署；资源为 `index-Cd8B3Omg.js`、`index-neaU568D.css` 和 `answerChartRuntime-CvBwvmlO.js`，gateway 重启一次，nginx 未修改或 reload。
+- 最终两服务 active，首页/health/auth 为 200/200/401，新资源 200 且 MIME 正确，新进程 error 为 0；生产浏览器加载新资源且无横向溢出或控制台错误。
+- 未修改既有非 Git 配置、凭据或用户数据，未产生非 Git backup；代码和文档保持未提交，未执行 commit/push。
+- 详见前后端 `docs/releases/2026-07-29-前台后台运行与断线恢复-v1.zh-CN.md`。
+
 ## 2026-07-29：静态 HTML 文件生成与下载（✅ 已部署）
 
 - `artifact_create` 新增 `html`，支持完整 HTML5 文档和自动包装的片段；参考 `langchao.html` 所需的内联 CSS、响应式布局、表格、页内锚点与 HTTPS 跳转均可直接生成下载。
@@ -1411,5 +1444,40 @@ WorkBuddy 式「专家」= **配置模板**（非常驻 Agent，运行时按配�
 - 最终 gateway/nginx active，首页与 `/health` 为 200，未登录 `/api/auth/me` 为 401，新 JS/CSS/字体为 200 且 MIME 符合当前 nginx 配置，gateway 新进程无 error 级日志，生产浏览器控制台为空。
 - 本轮未修改非 Git 配置或数据，未产生非 Git backup；代码和文档保持未提交，未执行 commit/push。
 - 详见后端 `docs/releases/2026-07-28-文件生成与审批等待优化-v1.zh-CN.md` 与前端 `docs/releases/2026-07-28-审批断线恢复与快速确认-v1.zh-CN.md`。
+
+---
+
+# 2026-07-29 公共预置 Skill 详情
+
+- 技能市场和已安装技能的全部卡片均可打开详情，未安装技能可先查看再安装；聊天输入框 Skill 选择器保持选择用途。
+- 逐份阅读生产 60 个公共/预置 `SKILL.md` 后编写独立中文摘要，详情覆盖能力、适用场景、前置条件和限制；非 Workflow Skill 不显示参数或数据范围，个人业务 Workflow 保持原详情与参数表单。
+- 本任务唯一一次前端构建通过（627 模块），资源为 `index-CwmTASmJ.js` / `index-CNA2Izhz.css` / `answerChartRuntime-CvBwvmlO.js`；前端源码和资源已部署，gateway 未重启，nginx 未修改或 reload。
+- 最终 gateway/nginx active，首页与 `/health` 为 200，未登录 `/api/auth/me` 为 401，新 JS/CSS 为 200 且 MIME 正确；生产浏览器桌面与 390px 布局无横向溢出，控制台为空。
+- 当前浏览器无生产登录态，未输入账号或触发真实 Skill 安装、卸载和使用；未产生非 Git backup，代码与文档保持未提交，未执行 commit/push。
+- 详见前端 `docs/releases/2026-07-29-公共预置Skill详情-v1.zh-CN.md`。
+
+---
+
+# 2026-07-29 Skill 加载失败显式提示
+
+- 技能目录和安装状态读取不再把网络、非 2xx 或非法响应伪装成空数组；真实 `data: []` 仍按正常空数据展示。
+- 刷新失败保留上次成功数据并显示统一错误提示和“重试”，首次失败不显示正常空态；安装状态未知时禁用相关操作，聊天选择器同步显示失败提示。
+- 安装/卸载保存失败直接恢复操作前的安装与聊天选中状态并展示原因，不再依赖二次 GET 回滚；后台共享目录读取失败也保留现有列表。
+- 请求失败/空数据/非法结构契约检查和 Vue SFC/template 解析通过；本任务唯一一次前端构建通过（627 模块），资源为 `index-xqJWyRE4.js` / `index-pzXiTzri.css` / `answerChartRuntime-CvBwvmlO.js`。
+- 前端源码和资源已部署，gateway 未重启，nginx 未修改或 reload；最终两服务 active，首页/health/auth 为 200/200/401，新 JS/CSS 为 200 且 MIME 正确，生产桌面与 390px 页面无横向溢出且控制台为空。
+- 未修改非 Git 配置、凭据或用户数据，未产生非 Git backup；代码与文档保持未提交，未执行 commit/push。
+- 详见前端 `docs/releases/2026-07-29-Skill加载失败显式提示-v1.zh-CN.md`。
+
+---
+
+# 2026-07-29 专家排行榜真实数据
+
+- 右侧专家排行榜删除静态十人名单，改为真实热门接口前十名，并与当前启用专家目录取交集，已删除、不存在或后台停用专家不再展示。
+- 左侧切换“最新”不改变右侧热门榜；召唤记录成功后后台刷新热门排序，接口失败保留上一榜并重新过滤，首次失败按当前启用目录兜底。
+- 排行说明删除不存在的“好评率”依据，调整为仅按使用频率；生产热门接口当前覆盖 14 名专家。
+- Vue SFC/template、文案语法和差异检查通过；本任务唯一一次前端构建通过（627 模块），资源为 `index-DLU7vu1A.js` / `index-pzXiTzri.css` / `answerChartRuntime-CvBwvmlO.js`。
+- 前端源码和资源已部署，gateway 未重启，nginx 未修改或 reload；最终两服务 active，首页/health/auth 为 200/200/401，新 JS/CSS 为 200 且 MIME 正确，生产 1280px 页面无横向溢出且控制台为空。
+- 当前浏览器无生产登录态，未输入账号直接点击登录后排行榜；临时移动视口覆盖未生效，本次未修改 CSS。未产生非 Git backup，未执行 commit/push。
+- 详见前端 `docs/releases/2026-07-29-专家排行榜真实数据-v1.zh-CN.md`。
 
 ---

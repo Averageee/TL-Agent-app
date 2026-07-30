@@ -41,7 +41,7 @@ class RunApprovalMixin:
         loop,
         queue,
         approval_data: Dict[str, Any],
-    ) -> bool:
+    ) -> Dict[str, bool]:
         event = dict(approval_data or {})
         event.update({
             "event": "approval.request",
@@ -70,7 +70,10 @@ class RunApprovalMixin:
             loop.call_soon_threadsafe(queue.put_nowait, event)
         except Exception:
             pass
-        return True
+        # A browser can legitimately leave while the server-side run keeps
+        # executing. Keep the request pending for the configured gateway
+        # approval window instead of failing after the short delivery ACK.
+        return {"delivered": True, "require_ack": False}
 
     def _complete_run_approval(self, run_id: str, approval_id: str) -> None:
         with self._run_status_lock:
