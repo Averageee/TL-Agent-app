@@ -1521,12 +1521,15 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
                 except Exception:
                     tools = []
                 is_enabled = name in enabled_toolsets
+                # Vision availability resolution can contact fallback providers.
+                # A read-only catalog request must not turn into a network health probe.
+                is_configured = is_enabled if name == "vision" else _toolset_has_keys(name, config)
                 data.append({
                     "name": name,
                     "label": label,
                     "description": desc,
                     "enabled": is_enabled,
-                    "configured": _toolset_has_keys(name, config),
+                    "configured": is_configured,
                     "tools": tools,
                 })
         except Exception:
@@ -4518,6 +4521,18 @@ FETCH FIRST 10001 ROWS ONLY
         for field in ("password_hash", "password_updated_at", "must_change_password"):
             if field in current:
                 updated[field] = current[field]
+        if not updated["enabled"]:
+            try:
+                await self._purge_web_user_business_workflows(employee_id)
+            except (OSError, RuntimeError, TypeError, ValueError):
+                logger.exception(
+                    "[api_server] failed to purge workflows for disabled user=%s",
+                    employee_id,
+                )
+                return web.json_response(
+                    _openai_error("停用前清理用户自建技能失败，请重试", code="workflow_cleanup_failed"),
+                    status=500,
+                )
         self._write_web_users([updated if item["employee_id"] == employee_id else item for item in users])
         if not updated["enabled"]:
             self._delete_web_sessions(employee_id=employee_id)
@@ -4568,6 +4583,17 @@ FETCH FIRST 10001 ROWS ONLY
         users = self._load_web_users()
         if not any(item["employee_id"] == employee_id for item in users):
             return web.json_response(_openai_error("用户不存在", code="not_found"), status=404)
+        try:
+            await self._purge_web_user_business_workflows(employee_id, drop_user=True)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            logger.exception(
+                "[api_server] failed to purge workflows for deleted user=%s",
+                employee_id,
+            )
+            return web.json_response(
+                _openai_error("删除前清理用户自建技能失败，请重试", code="workflow_cleanup_failed"),
+                status=500,
+            )
         self._write_web_users([item for item in users if item["employee_id"] != employee_id])
         self._delete_web_sessions(employee_id=employee_id)
         logger.info("[api_server] web user %s deleted by %s", employee_id, admin)
@@ -4817,6 +4843,39 @@ FETCH FIRST 10001 ROWS ONLY
             store[user] = normalized
             self._write_user_skills_store(store)
         return normalized
+
+    def _remove_user_business_workflow_skill_refs(
+        self,
+        user: str,
+        deleted_skill_names: List[str],
+        *,
+        drop_user: bool = False,
+    ) -> int:
+        path = self._web_user_skills_path()
+        with self._web_user_skills_lock:
+            if not path.exists():
+                return 0
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError("invalid web user skills store")
+            current = self._normalize_skill_name_list(loaded.get(user))
+            if drop_user:
+                removed = len(current)
+                changed = user in loaded
+                loaded.pop(user, None)
+            else:
+                deleted = set(self._normalize_skill_name_list(deleted_skill_names))
+                retained = [
+                    name for name in current
+                    if name not in deleted and not name.startswith("business-workflow-")
+                ]
+                removed = len(current) - len(retained)
+                changed = retained != current
+                if changed:
+                    loaded[user] = retained
+            if changed:
+                self._write_user_skills_store(loaded)
+            return removed
 
     @staticmethod
     def _normalize_skill_name_list(raw: Any) -> List[str]:
@@ -6512,6 +6571,116 @@ FETCH FIRST 10001 ROWS ONLY
             user,
             args,
             admin_authorized,
+        )
+
+    async def _purge_web_user_business_workflows(
+        self,
+        employee_id: str,
+        *,
+        drop_user: bool = False,
+    ) -> Dict[str, Any]:
+        result = await self._run_business_system_action(
+            employee_id,
+            {"action": "purge_user_workflows", "employee_id": employee_id},
+            admin_authorized=True,
+        )
+        if not result.get("success"):
+            raise RuntimeError(str(result.get("error") or "business workflow cleanup failed"))
+        removed_refs = self._remove_user_business_workflow_skill_refs(
+            employee_id,
+            list(result.get("deleted_skill_names") or []),
+            drop_user=drop_user,
+        )
+        return {**result, "removed_install_refs": removed_refs}
+
+    async def _handle_list_admin_business_workflows(
+        self,
+        request: "web.Request",
+    ) -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        admin, admin_err = self._require_admin(request)
+        if admin_err is not None:
+            return admin_err
+        result = await self._run_business_system_action(
+            admin,
+            {"action": "list_all_workflows"},
+            admin_authorized=True,
+        )
+        if not result.get("success"):
+            logger.error(
+                "[api_server] admin workflow listing failed admin=%s error=%s",
+                admin,
+                str(result.get("error") or "unknown error")[:300],
+            )
+            return web.json_response(
+                _openai_error("用户自建技能加载失败", code="workflow_store_error"),
+                status=500,
+            )
+
+        users = {item["employee_id"]: item for item in self._load_web_users()}
+        owner_name_query = str(request.query.get("name") or "").strip().casefold()
+        employee_query = str(request.query.get("employee") or "").strip().casefold()
+        category_query = str(request.query.get("category") or "").strip().casefold()
+        all_items = []
+        owner_filtered = []
+        for workflow in result.get("workflows") or []:
+            if not isinstance(workflow, dict):
+                continue
+            employee_id = str(workflow.get("owner_employee_id") or "").strip()
+            owner = users.get(employee_id)
+            if owner is None or owner.get("enabled") is False:
+                continue
+            owner_name = str(owner.get("name") or employee_id).strip()
+            item = {
+                "id": str(workflow.get("id") or ""),
+                "name": str(workflow.get("skill_name") or ""),
+                "display_name": str(workflow.get("name") or ""),
+                "description": str(workflow.get("description") or ""),
+                "category": str(workflow.get("category_name") or "业务工作流"),
+                "category_id": str(workflow.get("category_id") or "business-workflow"),
+                "source": "business_workflow",
+                "owner_employee_id": employee_id,
+                "owner_name": owner_name,
+                "created_at": str(workflow.get("created_at") or ""),
+                "updated_at": str(workflow.get("updated_at") or ""),
+                "step_count": int(workflow.get("step_count") or 0),
+            }
+            all_items.append(item)
+            if owner_name_query and owner_name_query not in owner_name.casefold():
+                continue
+            if employee_query and not employee_id.casefold().startswith(employee_query):
+                continue
+            owner_filtered.append(item)
+
+        category_counts: Dict[str, int] = {}
+        for item in owner_filtered:
+            category = item["category"]
+            category_counts[category] = category_counts.get(category, 0) + 1
+        filtered = [
+            item for item in owner_filtered
+            if not category_query or item["category"].casefold() == category_query
+        ]
+        filtered.sort(
+            key=lambda item: (item.get("updated_at") or item.get("created_at") or "", item["name"]),
+            reverse=True,
+        )
+        page = self._paginate_query_items(request, filtered, default_page_size=24)
+        return web.json_response(
+            {
+                "object": "list",
+                **page,
+                "total_all": len(all_items),
+                "categories": [
+                    {"name": name, "count": count}
+                    for name, count in sorted(
+                        category_counts.items(),
+                        key=lambda item: (-item[1], item[0]),
+                    )
+                ],
+            },
+            headers={"Cache-Control": "no-store"},
         )
 
     async def _handle_list_business_systems(self, request: "web.Request") -> "web.Response":
@@ -11007,6 +11176,10 @@ FETCH FIRST 10001 ROWS ONLY
             self._app.router.add_get(
                 "/api/business-workflows",
                 self._handle_list_business_workflows,
+            )
+            self._app.router.add_get(
+                "/api/admin/business-workflows",
+                self._handle_list_admin_business_workflows,
             )
             self._app.router.add_post(
                 "/api/business-workflows",

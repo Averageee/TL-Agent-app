@@ -57,6 +57,8 @@ _MANAGEMENT_ACTIONS = {
     "cancel_discovery_job",
     "save_operation",
     "test_connection",
+    "list_all_workflows",
+    "purge_user_workflows",
 }
 
 
@@ -198,6 +200,72 @@ def _save_user_workflows(user: str, workflows: Dict[str, WorkflowRecipe]) -> Non
             for workflow_id, workflow in workflows.items()
         }
         _write_workflow_store(store)
+
+
+def _all_workflows_public() -> list[Dict[str, Any]]:
+    workflow_store = _read_workflow_store()
+    category_store = _read_workflow_category_store()
+    workflows = []
+    for raw_user, raw_workflows in workflow_store.items():
+        user = str(raw_user)
+        if not _ID_RE.fullmatch(user) or not isinstance(raw_workflows, dict):
+            continue
+        category_state = _normalize_workflow_category_state(category_store.get(user))
+        for workflow_id, raw in raw_workflows.items():
+            if not isinstance(raw, dict):
+                continue
+            try:
+                workflow = WorkflowRecipe.from_dict({
+                    **raw,
+                    "id": str(raw.get("id") or workflow_id),
+                })
+            except (TypeError, ValueError):
+                logger.warning(
+                    "Ignoring invalid business workflow user=%s workflow=%s",
+                    user,
+                    workflow_id,
+                )
+                continue
+            workflows.append({
+                **_workflow_public(workflow, user, category_state),
+                "owner_employee_id": user,
+            })
+    return workflows
+
+
+def _purge_user_workflows(user: str) -> Dict[str, Any]:
+    if not _ID_RE.fullmatch(user):
+        raise ValueError("invalid workflow owner")
+    deleted_workflows = []
+    with _WORKFLOW_STORE_LOCK:
+        store = _read_workflow_store()
+        raw_workflows = store.pop(user, None)
+        if isinstance(raw_workflows, dict):
+            for workflow_id, raw in raw_workflows.items():
+                if not isinstance(raw, dict):
+                    continue
+                try:
+                    workflow = WorkflowRecipe.from_dict({
+                        **raw,
+                        "id": str(raw.get("id") or workflow_id),
+                    })
+                except (TypeError, ValueError):
+                    continue
+                deleted_workflows.append(workflow)
+            _write_workflow_store(store)
+    category_deleted = False
+    with _WORKFLOW_CATEGORY_STORE_LOCK:
+        category_store = _read_workflow_category_store()
+        if user in category_store:
+            category_store.pop(user, None)
+            _write_workflow_category_store(category_store)
+            category_deleted = True
+    return {
+        "owner_employee_id": user,
+        "deleted_count": len(deleted_workflows),
+        "deleted_skill_names": [item.skill_name for item in deleted_workflows],
+        "category_deleted": category_deleted,
+    }
 
 
 def _workflow_reference_count(system_id: str) -> int:
@@ -1690,10 +1758,15 @@ def _handle(args: Dict[str, Any], *, admin_authorized: bool = False, **_kwargs) 
                     for item in _user_workflows(user).values()
                 ],
             }
+        elif action == "list_all_workflows":
+            result = {"workflows": _all_workflows_public()}
         elif action == "save_workflow":
             result = _save_workflow(args, user)
         elif action == "delete_workflow":
             result = _delete_workflow(args, user)
+        elif action == "purge_user_workflows":
+            target_user = str(args.get("employee_id") or "").strip()
+            result = _purge_user_workflows(target_user)
         elif action == "set_workflow_category":
             result = _set_workflow_category(args, user)
         elif action == "list_workflow_categories":

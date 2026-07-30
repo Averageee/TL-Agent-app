@@ -785,6 +785,41 @@ class TestToolsetsEndpoint:
                 assert by_name["default"]["configured"] is True
 
     @pytest.mark.asyncio
+    async def test_toolsets_does_not_probe_vision_provider(self, adapter):
+        """Catalog reads must not resolve live vision fallback providers."""
+        fake_toolsets = [
+            ("vision", "Vision", "Image analysis"),
+            ("web", "Web", "Search and extract"),
+        ]
+
+        def _has_keys(name, _config):
+            if name == "vision":
+                raise AssertionError("vision provider probe must not run")
+            return True
+
+        with patch(
+            "hermes_cli.tools_config._get_effective_configurable_toolsets",
+            return_value=fake_toolsets,
+        ), patch(
+            "hermes_cli.tools_config._get_platform_tools",
+            return_value={"vision"},
+        ), patch(
+            "hermes_cli.tools_config._toolset_has_keys",
+            side_effect=_has_keys,
+        ), patch(
+            "toolsets.resolve_toolset",
+            side_effect=lambda name: [f"{name}_tool"],
+        ):
+            app = _create_app(adapter)
+            async with TestClient(TestServer(app)) as cli:
+                resp = await cli.get("/v1/toolsets")
+                assert resp.status == 200
+                data = await resp.json()
+                by_name = {ts["name"]: ts for ts in data["data"]}
+                assert by_name["vision"]["configured"] is True
+                assert by_name["web"]["configured"] is True
+
+    @pytest.mark.asyncio
     async def test_toolsets_handles_resolution_failure_per_toolset(self, adapter):
         """If one toolset fails to resolve, others still appear with empty tools."""
         fake_toolsets = [

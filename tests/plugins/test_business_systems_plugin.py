@@ -1295,6 +1295,72 @@ def test_user_workflow_saves_cross_system_steps_and_replays_with_inputs(tmp_path
         clear_session_vars(other_tokens)
 
 
+def test_admin_can_list_and_purge_user_workflows(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    plugin = _load_plugin()
+    (tmp_path / "business_workflows.json").write_text(
+        json.dumps({
+            "u1001": {
+                "workflow-a": {
+                    "id": "workflow-a",
+                    "name": "Daily Levels",
+                    "skill_name": "business-workflow-a",
+                    "description": "Read daily levels.",
+                    "category_id": "reports",
+                    "updated_at": "2026-07-30T10:00:00+08:00",
+                },
+            },
+            "u1002": {
+                "workflow-b": {
+                    "id": "workflow-b",
+                    "name": "Device Status",
+                    "skill_name": "business-workflow-b",
+                    "description": "Read device status.",
+                    "updated_at": "2026-07-29T10:00:00+08:00",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (tmp_path / "business_workflow_categories.json").write_text(
+        json.dumps({
+            "u1001": {
+                "categories": [{"id": "reports", "name": "Reports"}],
+                "default_category_id": "reports",
+            },
+            "u1002": {
+                "categories": [{"id": "business-workflow", "name": "Business Workflow"}],
+                "default_category_id": "business-workflow",
+            },
+        }),
+        encoding="utf-8",
+    )
+    tokens = set_session_vars(user_id="admin")
+    try:
+        denied = _model_call(plugin, action="list_all_workflows")
+        listed = _call(plugin, action="list_all_workflows")
+        purged = _call(plugin, action="purge_user_workflows", employee_id="u1001")
+    finally:
+        clear_session_vars(tokens)
+
+    assert denied["success"] is False
+    assert {(item["owner_employee_id"], item["category_name"]) for item in listed["workflows"]} == {
+        ("u1001", "Reports"),
+        ("u1002", "Business Workflow"),
+    }
+    assert purged == {
+        "success": True,
+        "owner_employee_id": "u1001",
+        "deleted_count": 1,
+        "deleted_skill_names": ["business-workflow-a"],
+        "category_deleted": True,
+    }
+    workflows = json.loads((tmp_path / "business_workflows.json").read_text(encoding="utf-8"))
+    categories = json.loads((tmp_path / "business_workflow_categories.json").read_text(encoding="utf-8"))
+    assert set(workflows) == {"u1002"}
+    assert set(categories) == {"u1002"}
+
+
 def test_auth_type_change_requires_matching_credentials(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     plugin = _load_plugin()

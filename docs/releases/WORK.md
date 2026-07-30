@@ -1,5 +1,42 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-30：后台技能目录刷新性能修复（✅ 已部署）
+
+- `/v1/toolsets` 不再为 `vision` 配置状态解析真实 Provider，避免 OpenRouter 异常和 Nous 未认证时每次列表请求等待约 15 秒。
+- 管理端初始化并行加载工具集与技能目录，工具集延迟不再阻塞技能卡片显示；技能目录仍保留独立失败状态。
+- 后端语法与专项测试 `4 passed`、前端 SFC/template、差异检查和唯一一次前端构建通过；前后端已部署，gateway 重启一次，nginx 未修改或 reload。
+- 最终 `/v1/toolsets` 从约 15.25 秒降至 0.251 秒，`/v1/skills` 为 0.236 秒；两服务 active，首页/health/auth 为 200/200/401，新资源 200 且 MIME 正确，浏览器加载新入口且无 warning/error。
+- 未修改非 Git 配置、凭据或运行数据，不产生 backup；未执行 commit/push。
+- 详见前后端 `docs/releases/2026-07-30-后台技能目录刷新性能修复-v1.zh-CN.md`。
+
+## 2026-07-30：删除两个历史水务 Skill（✅ 已部署）
+
+- 从生产 `HERMES_HOME` 删除无显式用户归属的“水监测数据分析”和“水厂数据导出”两个文件型 Skill；用户安装索引中无相关引用，未修改其他水务 Skill、个人业务工作流或历史记录。
+- 删除前完整备份 4 个非 Git 文件到 `/usr/local/lib/agent-deploy/backups/remove-water-skills-20260730-110156`，备份目录及内容已限制为仅属主可访问。
+- 本次仅变更运行时 Skill 数据和后端发布文档，无前端改动、构建、gateway 重启或 nginx reload；未执行 commit/push。
+- 详见 `docs/releases/2026-07-30-删除历史水务Skill-v1.zh-CN.md`。
+
+## 2026-07-30：后台用户自建技能管理（✅ 已部署）
+
+- 技能管理新增“用户自建”一级领域，个人业务工作流不再落入“待分类”；按个人分类聚合，并以只读卡片显示归属姓名、工号和更新时间。
+- 新增管理员专用 Workflow Skill 分页接口，支持姓名包含、工号前缀、分类筛选和 AND 语义，默认每页 24 条并按更新时间倒序；失败只影响用户自建领域。
+- 用户停用或删除前永久清理其个人 Workflow Skill 和分类；停用保留公共 Skill 安装，删除账号时移除该用户安装记录。
+- 本地语法、SFC/template 和差异检查通过；唯一一次前端构建通过（627 模块）；生产相关测试全部通过。
+- 前后端源码、测试、运行时插件和资源已部署；资源为 `index-DTMqCqGn.js`、`index-etkRWeGq.css` 和 `answerChartRuntime-CvBwvmlO.js`，gateway 重启一次，nginx 未修改或 reload。
+- 最终两服务 active，首页/health/auth 为 200/200/401，管理员 Workflow 未登录为 401，新 JS/CSS 为 200 且 MIME 正确；生产浏览器无横向溢出或控制台错误。
+- 修复既有 `dist/assets` 目录 `0700` 导致 nginx 无法读取资源的问题；未修改非 Git 配置、凭据或现有用户 Workflow 数据，不产生 backup，未执行 commit/push。
+- 详见前后端 `docs/releases/2026-07-30-后台用户自建技能管理-v1.zh-CN.md`。
+
+## 2026-07-30：后台技能管理视觉精修（✅ 已部署）
+
+- 技能管理筛选重组为一级领域、二级分类和搜索/来源三层，补充结果数；技能卡片保持 3/2/1 列并收紧至约 164px，完整保留名称、ID、摘要、领域、分类、来源和版本。
+- 页面改为中性工作区，蓝/青/琥珀分别表达操作、自建和平台只读；移除卡片渐变及顶条，统一编辑/删除操作、焦点状态和分类弹窗视觉。
+- 新增加载、失败保留旧数据、重试和筛选空态恢复；既有技能 API、分类映射、编辑器结构和权限未修改。
+- Vue SFC/template 与差异检查通过；本任务唯一一次前端构建通过（627 模块），资源为 `index-Cpj_ExxR.js`、`index-dT5bpiPB.css` 和 `answerChartRuntime-CvBwvmlO.js`。
+- 前端源码、文档和资源已部署；gateway 未重启，nginx 未修改或 reload。最终两服务 active，首页/health/auth 为 200/200/401，新 JS/CSS 为 200 且 MIME 正确。
+- 当前浏览器无管理员登录态，未输入生产凭据，浏览器验收不包含登录后的技能卡片真实截图；未修改非 Git 配置或数据，不产生 backup，未执行 commit/push。
+- 详见前端 `docs/releases/2026-07-30-后台技能管理视觉精修-v1.zh-CN.md`。
+
 ## 2026-07-30：前台知识库多选（✅ 已部署）
 
 - 新任务聊天框支持连续选择、取消和清除多个知识库，按钮显示已选数量，输入框上方按库展示可移除标签。

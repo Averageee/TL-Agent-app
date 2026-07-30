@@ -4,7 +4,7 @@ import asyncio
 import json
 import sqlite3
 import time
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 import pytest
 from aiohttp import web
@@ -69,6 +69,8 @@ def _make_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_get("/api/user-preferences", adapter._handle_get_user_preferences)
     app.router.add_put("/api/user-preferences", adapter._handle_save_user_preferences)
     app.router.add_get("/api/users", adapter._handle_list_web_users)
+    app.router.add_put("/api/users/{employee_id}", adapter._handle_update_web_user)
+    app.router.add_delete("/api/users/{employee_id}", adapter._handle_delete_web_user)
     app.router.add_get(
         "/api/admin/users/{employee_id}/conversations",
         adapter._handle_admin_user_conversations,
@@ -113,6 +115,10 @@ def _make_app(adapter: APIServerAdapter) -> web.Application:
         adapter._handle_delete_business_system,
     )
     app.router.add_get("/api/business-workflows", adapter._handle_list_business_workflows)
+    app.router.add_get(
+        "/api/admin/business-workflows",
+        adapter._handle_list_admin_business_workflows,
+    )
     app.router.add_post("/api/business-workflows", adapter._handle_save_business_workflow)
     app.router.add_delete(
         "/api/business-workflows/{workflow_id}",
@@ -735,6 +741,153 @@ async def test_admin_can_page_and_filter_web_users(adapter, tmp_path, monkeypatc
             assert payload["page"] == 2
             assert payload["page_size"] == 1
             assert [item["employee_id"] for item in payload["data"]] == ["u1003"]
+
+
+@pytest.mark.asyncio
+async def test_admin_can_filter_and_page_user_workflow_skills(adapter, tmp_path, monkeypatch):
+    users_path = tmp_path / "web_users.json"
+    users_path.write_text(
+        json.dumps([
+            {"employee_id": "u1001", "name": "Alice Zhang", "enabled": True},
+            {"employee_id": "u1002", "name": "Alice Li", "enabled": True},
+            {"employee_id": "u2001", "name": "Bob", "enabled": True},
+            {"employee_id": "admin", "name": "Test Admin", "enabled": True},
+        ]),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_WEB_ADMINS", "admin")
+    workflows = [
+        {
+            "id": "workflow-1",
+            "name": "Daily Levels",
+            "skill_name": "business-workflow-1",
+            "description": "Read daily levels.",
+            "category_id": "reports",
+            "category_name": "Reports",
+            "owner_employee_id": "u1001",
+            "updated_at": "2026-07-30T10:00:00+08:00",
+            "step_count": 2,
+        },
+        {
+            "id": "workflow-2",
+            "name": "Weekly Levels",
+            "skill_name": "business-workflow-2",
+            "description": "Read weekly levels.",
+            "category_id": "reports",
+            "category_name": "Reports",
+            "owner_employee_id": "u1002",
+            "updated_at": "2026-07-29T10:00:00+08:00",
+            "step_count": 1,
+        },
+        {
+            "id": "workflow-3",
+            "name": "Device Status",
+            "skill_name": "business-workflow-3",
+            "description": "Read device status.",
+            "category_id": "devices",
+            "category_name": "Devices",
+            "owner_employee_id": "u2001",
+            "updated_at": "2026-07-28T10:00:00+08:00",
+            "step_count": 1,
+        },
+    ]
+    app = _make_app(adapter)
+    with (
+        patch.object(adapter, "_web_users_path", return_value=users_path),
+        patch.object(
+            adapter,
+            "_run_business_system_action",
+            new=AsyncMock(return_value={"success": True, "workflows": workflows}),
+        ),
+    ):
+        async with TestClient(TestServer(app)) as client:
+            denied = await client.get(
+                "/api/admin/business-workflows",
+                headers=_headers(adapter, "u1001"),
+            )
+            response = await client.get(
+                "/api/admin/business-workflows?name=alice&employee=u1&category=Reports&page=1&page_size=1",
+                headers=_headers(adapter, "admin"),
+            )
+            payload = await response.json()
+
+    assert denied.status == 401
+    assert response.status == 200
+    assert payload["total_all"] == 3
+    assert payload["total"] == 2
+    assert payload["page_count"] == 2
+    assert payload["categories"] == [{"name": "Reports", "count": 2}]
+    assert payload["data"][0] == {
+        "id": "workflow-1",
+        "name": "business-workflow-1",
+        "display_name": "Daily Levels",
+        "description": "Read daily levels.",
+        "category": "Reports",
+        "category_id": "reports",
+        "source": "business_workflow",
+        "owner_employee_id": "u1001",
+        "owner_name": "Alice Zhang",
+        "created_at": "",
+        "updated_at": "2026-07-30T10:00:00+08:00",
+        "step_count": 2,
+    }
+
+
+@pytest.mark.asyncio
+async def test_disabling_and_deleting_users_purges_business_workflows(adapter, monkeypatch):
+    monkeypatch.setenv("HERMES_WEB_ADMINS", "admin")
+    purge = AsyncMock(return_value={"success": True})
+    app = _make_app(adapter)
+    with patch.object(adapter, "_purge_web_user_business_workflows", new=purge):
+        async with TestClient(TestServer(app)) as client:
+            disabled = await client.put(
+                "/api/users/u1001",
+                headers=_headers(adapter, "admin"),
+                json={"name": "Test User", "role": "普通用户", "enabled": False},
+            )
+            deleted = await client.delete(
+                "/api/users/u1001",
+                headers=_headers(adapter, "admin"),
+            )
+
+    assert disabled.status == 200
+    assert deleted.status == 200
+    assert purge.await_args_list == [
+        call("u1001"),
+        call("u1001", drop_user=True),
+    ]
+
+
+def test_workflow_install_reference_cleanup_preserves_public_skills(adapter, tmp_path, monkeypatch):
+    skills_path = tmp_path / "web_user_skills.json"
+    skills_path.write_text(
+        json.dumps({
+            "u1001": ["github", "business-workflow-a", "business-workflow-stale"],
+            "u1002": ["documents"],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(adapter, "_web_user_skills_path", lambda: skills_path)
+
+    removed = adapter._remove_user_business_workflow_skill_refs(
+        "u1001",
+        ["business-workflow-a"],
+    )
+    assert removed == 2
+    assert json.loads(skills_path.read_text(encoding="utf-8")) == {
+        "u1001": ["github"],
+        "u1002": ["documents"],
+    }
+
+    removed = adapter._remove_user_business_workflow_skill_refs(
+        "u1001",
+        [],
+        drop_user=True,
+    )
+    assert removed == 1
+    assert json.loads(skills_path.read_text(encoding="utf-8")) == {
+        "u1002": ["documents"],
+    }
 
 
 @pytest.mark.asyncio
