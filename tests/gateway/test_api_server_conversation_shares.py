@@ -132,6 +132,22 @@ def _write_attachment(adapter: APIServerAdapter, owner: str, attachment_id: str)
     return source
 
 
+def test_v1_share_manifest_defaults_to_complete_turn(adapter):
+    public = adapter._public_share({
+        "token": "a" * 43,
+        "title": "旧分享",
+        "owner_name": "张三",
+        "shared_at": 1,
+        "expires_at": 2,
+        "turns": [{"index": 0, "user": "旧问题", "answer": "旧回答", "files": []}],
+    })
+
+    assert public["turns"][0]["include_question"] is True
+    assert public["turns"][0]["include_answer"] is True
+    assert public["turns"][0]["user"] == "旧问题"
+    assert public["turns"][0]["answer"] == "旧回答"
+
+
 @pytest.mark.asyncio
 async def test_share_is_owner_scoped_and_public_snapshot_is_minimal(adapter, tmp_path):
     generated = tmp_path / "report.txt"
@@ -170,6 +186,57 @@ async def test_share_is_owner_scoped_and_public_snapshot_is_minimal(adapter, tmp
     assert "/api/artifacts/" not in public["turns"][0]["answer"]
     assert public["turns"][0]["files"][0]["filename"] == "报告.txt"
     assert foreign.status == 404
+
+
+@pytest.mark.asyncio
+async def test_share_can_select_question_and_answer_independently(adapter, tmp_path):
+    generated = tmp_path / "partial-report.txt"
+    generated.write_text("generated snapshot", encoding="utf-8")
+    artifact = business_artifacts.register_file(
+        "u1001", generated, filename="局部报告.txt", session_id="web-session-1"
+    )
+    attachment_id = "d" * 16
+    _write_attachment(adapter, "u1001", attachment_id)
+    _write_conversation(adapter, "u1001", artifact, attachment_id)
+
+    async with TestClient(TestServer(_make_app(adapter))) as client:
+        headers = _headers(adapter, "u1001")
+        response = await client.post(
+            "/api/conversation-shares",
+            headers=headers,
+            json={
+                "session_id": "web-session-1",
+                "turn_selections": [
+                    {"index": 0, "include_question": True, "include_answer": False},
+                    {"index": 1, "include_question": False, "include_answer": True},
+                ],
+            },
+        )
+        created = await response.json()
+        token = created["share_path"].split("/")[-1]
+        public = (await (await client.get(f"/api/conversation-shares/public/{token}")).json())["data"]
+        status = await (
+            await client.get("/api/conversation-shares/web-session-1", headers=headers)
+        ).json()
+
+    assert response.status == 200
+    assert public["turns"][0] == {
+        "index": 0,
+        "include_question": True,
+        "include_answer": False,
+        "user": "第一问",
+        "answer": "",
+        "files": [],
+    }
+    assert public["turns"][1]["include_question"] is False
+    assert public["turns"][1]["include_answer"] is True
+    assert public["turns"][1]["user"] == ""
+    assert public["turns"][1]["answer"] == "第二答"
+    assert [file["filename"] for file in public["turns"][1]["files"]] == ["局部报告.txt"]
+    assert status["turn_selections"] == [
+        {"index": 0, "include_question": True, "include_answer": False},
+        {"index": 1, "include_question": False, "include_answer": True},
+    ]
 
 
 @pytest.mark.asyncio

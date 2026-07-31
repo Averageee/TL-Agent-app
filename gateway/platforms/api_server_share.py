@@ -231,22 +231,57 @@ class ConversationShareMixin:
         copied[file_id] = public
         return public
 
+    @staticmethod
+    def _normalize_share_selections(
+        selected_indexes: Any,
+        selected_selections: Any,
+    ) -> list[Dict[str, Any]]:
+        if selected_selections is None:
+            if not isinstance(selected_indexes, list) or not selected_indexes:
+                raise ShareValidationError("至少选择一个问题或回答", code="empty_selection")
+            raw_selections = [
+                {"index": value, "include_question": True, "include_answer": True}
+                for value in selected_indexes
+            ]
+        else:
+            if not isinstance(selected_selections, list) or not selected_selections:
+                raise ShareValidationError("至少选择一个问题或回答", code="empty_selection")
+            raw_selections = selected_selections
+
+        normalized: Dict[int, Dict[str, Any]] = {}
+        for raw in raw_selections:
+            if not isinstance(raw, dict):
+                raise ShareValidationError("分享选择项非法", code="invalid_selection")
+            try:
+                index = int(raw.get("index"))
+            except (TypeError, ValueError) as exc:
+                raise ShareValidationError("轮次索引非法", code="invalid_turn") from exc
+            include_question = raw.get("include_question") is True
+            include_answer = raw.get("include_answer") is True
+            if not include_question and not include_answer:
+                raise ShareValidationError("每轮至少选择问题或回答", code="empty_turn_selection")
+            selection = normalized.setdefault(
+                index,
+                {"index": index, "include_question": False, "include_answer": False},
+            )
+            selection["include_question"] = selection["include_question"] or include_question
+            selection["include_answer"] = selection["include_answer"] or include_answer
+
+        if len(normalized) > _SHARE_MAX_TURNS:
+            raise ShareValidationError("单次最多分享 100 轮对话", code="too_many_turns", status=413)
+        return [normalized[index] for index in sorted(normalized)]
+
     def _build_share_snapshot(
         self,
         owner: str,
         session_id: str,
         selected_indexes: Any,
+        selected_selections: Any,
         token: str,
         now: float,
     ) -> Dict[str, Any]:
-        if not isinstance(selected_indexes, list) or not selected_indexes:
-            raise ShareValidationError("至少选择一轮对话", code="empty_selection")
-        if len(selected_indexes) > _SHARE_MAX_TURNS:
-            raise ShareValidationError("单次最多分享 100 轮对话", code="too_many_turns", status=413)
-        try:
-            indexes = sorted({int(value) for value in selected_indexes})
-        except (TypeError, ValueError) as exc:
-            raise ShareValidationError("轮次索引非法", code="invalid_turn") from exc
+        selections = self._normalize_share_selections(selected_indexes, selected_selections)
+        indexes = [selection["index"] for selection in selections]
 
         task = self._owned_conversation_task(owner, session_id)
         conversation = task.get("conversation") or {}
@@ -270,17 +305,24 @@ class ConversationShareMixin:
         try:
             from gateway.business_artifacts import get_artifact
 
-            for index in indexes:
+            for selection in selections:
+                index = selection["index"]
+                include_question = selection["include_question"]
+                include_answer = selection["include_answer"]
                 turn = turns[index]
                 if not isinstance(turn, dict):
                     raise ShareValidationError("所选轮次不可分享", code="invalid_turn")
                 user_text = str(turn.get("user") or "").strip()
                 answer = str(turn.get("answer") or "").strip()
-                if not user_text or not answer or turn.get("status") not in (None, "", "done", "completed"):
-                    raise ShareValidationError("只能分享已完成且包含回答的轮次", code="turn_not_ready")
+                if turn.get("status") not in (None, "", "done", "completed"):
+                    raise ShareValidationError("只能分享已完成的轮次", code="turn_not_ready")
+                if include_question and not user_text:
+                    raise ShareValidationError("所选问题没有内容", code="question_not_ready")
+                if include_answer and not answer:
+                    raise ShareValidationError("所选回答没有内容", code="answer_not_ready")
 
                 turn_files = []
-                for raw in turn.get("artifacts") or []:
+                for raw in ((turn.get("artifacts") or []) if include_answer else []):
                     artifact_id = str(raw.get("id") or "") if isinstance(raw, dict) else ""
                     if not re.fullmatch(r"[a-f0-9]{32}", artifact_id):
                         continue
@@ -300,7 +342,7 @@ class ConversationShareMixin:
                     if public_file:
                         turn_files.append(public_file)
 
-                for raw_id in turn.get("attachmentIds") or []:
+                for raw_id in ((turn.get("attachmentIds") or []) if include_answer else []):
                     attachment_id = str(raw_id or "")
                     if not re.fullmatch(r"[a-f0-9]{16}", attachment_id):
                         continue
@@ -323,8 +365,10 @@ class ConversationShareMixin:
 
                 public_turns.append({
                     "index": index,
-                    "user": user_text,
-                    "answer": _ARTIFACT_LINK_RE.sub("", answer).strip(),
+                    "include_question": include_question,
+                    "include_answer": include_answer,
+                    "user": user_text if include_question else "",
+                    "answer": _ARTIFACT_LINK_RE.sub("", answer).strip() if include_answer else "",
                     "files": [self._public_share_file(item, token) for item in turn_files],
                 })
         except Exception:
@@ -335,7 +379,7 @@ class ConversationShareMixin:
         display_name = str(user.get("name") or user.get("display_name") or "TL-Agent 用户").strip()[:120]
         expires_at = now + _SHARE_TTL_SECONDS
         manifest = {
-            "schema_version": 1,
+            "schema_version": 2,
             "token": token,
             "owner_id": owner,
             "owner_name": display_name or "TL-Agent 用户",
@@ -374,6 +418,23 @@ class ConversationShareMixin:
             "download_url": f"/api/conversation-shares/public/{token}/files/{file_id}",
         }
 
+    def _public_share_turn(self, turn: Dict[str, Any], token: str) -> Dict[str, Any]:
+        # Version 1 manifests always contain a complete question-and-answer turn.
+        include_question = turn.get("include_question") is not False
+        include_answer = turn.get("include_answer") is not False
+        return {
+            "index": int(turn.get("index") or 0),
+            "include_question": include_question,
+            "include_answer": include_answer,
+            "user": str(turn.get("user") or "") if include_question else "",
+            "answer": str(turn.get("answer") or "") if include_answer else "",
+            "files": [
+                self._public_share_file(file, token)
+                for file in turn.get("files") or []
+                if include_answer and isinstance(file, dict)
+            ],
+        }
+
     def _public_share(self, manifest: Dict[str, Any]) -> Dict[str, Any]:
         token = str(manifest.get("token") or "")
         return {
@@ -382,16 +443,7 @@ class ConversationShareMixin:
             "shared_at": _iso_timestamp(float(manifest.get("shared_at") or 0)),
             "expires_at": _iso_timestamp(float(manifest.get("expires_at") or 0)),
             "turns": [
-                {
-                    "index": int(turn.get("index") or 0),
-                    "user": str(turn.get("user") or ""),
-                    "answer": str(turn.get("answer") or ""),
-                    "files": [
-                        self._public_share_file(file, token)
-                        for file in turn.get("files") or []
-                        if isinstance(file, dict)
-                    ],
-                }
+                self._public_share_turn(turn, token)
                 for turn in manifest.get("turns") or []
                 if isinstance(turn, dict)
             ],
@@ -464,12 +516,20 @@ class ConversationShareMixin:
             return body_err
         session_id = str(body.get("session_id") or "").strip()
         selected_indexes = body.get("turn_indexes")
+        selected_selections = body.get("turn_selections")
 
         def create() -> Dict[str, Any]:
             now = time.time()
             with self._conversation_share_lock:
                 token = self._active_share_token(owner, session_id, now) or secrets.token_urlsafe(32)
-                return self._build_share_snapshot(owner, session_id, selected_indexes, token, now)
+                return self._build_share_snapshot(
+                    owner,
+                    session_id,
+                    selected_indexes,
+                    selected_selections,
+                    token,
+                    now,
+                )
 
         try:
             manifest = await asyncio.to_thread(create)
@@ -517,6 +577,15 @@ class ConversationShareMixin:
             "share_path": f"/share/{token}",
             "expires_at": _iso_timestamp(float(manifest["expires_at"])),
             "turn_indexes": [int(turn.get("index") or 0) for turn in manifest.get("turns") or []],
+            "turn_selections": [
+                {
+                    "index": int(turn.get("index") or 0),
+                    "include_question": turn.get("include_question") is not False,
+                    "include_answer": turn.get("include_answer") is not False,
+                }
+                for turn in manifest.get("turns") or []
+                if isinstance(turn, dict)
+            ],
         })
 
     async def _handle_revoke_conversation_share(self, request: "web.Request") -> "web.Response":

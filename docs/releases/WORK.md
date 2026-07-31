@@ -1,5 +1,53 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-07-31：生产全量测试执行与用例回填
+
+- 按生产测试表执行并回填 114 条用例：55 通过、7 失败、1 阻塞、51 未执行或跳过；结果文件为 `TL-Agent-production-QA-20260731.xlsx`。
+- 失败项为：新会话上下文泄露、单次审批重复触发、拒绝审批后重新等待、TXT 附件服务端读取失败、重复业务系统 ID 状态码契约不符、损坏 PDF 返回 500、375/768px 响应式布局异常；分别记录为 `BUG-QA-001` 至 `BUG-QA-007`。
+- 未执行范围包括 30 条以上消息历史、已过期 HTML 站内预览契约、按要求跳过的 Qwen 2.5 主观对比，以及缺少隔离故障注入/重启/负载环境、专用专家团队、外部数据库、业务系统、无效模型、embedding/rerank 和 SSRF 环境的项目。
+- 已验证鉴权和双 Cookie 隔离、跨用户会话/Run/Artifact/审批隔离、停止与恢复、Markdown XSS/ECharts、Skill 安装和版本回滚、自动化、分享导出、反馈、PDF/DOCX/XLSX 知识库链路、用户生命周期及低并发 API 基线；临时用户、任务、技能、分享和知识库已清理。
+- 修改运行期非 Git 数据前建立 `/usr/local/lib/agent-deploy/backups/production-qa-20260731-20260731_125855`，目录权限 0700，备份文件权限 0600；仅包含本次涉及的用户、自动化、反馈、技能安装和知识库运行数据。
+- 本次未修改前后端代码和运行配置，未构建、未部署、未重启 gateway、未 reload nginx；仅同步本条 `WORK.md` 未提交记录并清理精确匹配的 QA 临时数据。
+- 全部代码和文档保持未提交，未执行 commit/push。
+
+## 2026-07-31：对话分享独立选择与高亮（✅ 已部署）
+
+- 分享模式由整轮选择拆为问题、回答两个独立选择项；选中项分别显示蓝色描边和投影，底栏按“项”计数，默认选中最后一轮的两个项目。
+- 追加修复浅色主题消息阴影覆盖选中态的问题：主题层显式保留更清晰的蓝色描边与投影，助手选中项增加白色承载面。
+- 选中效果进一步收敛为勾选图标、2px 选择环、淡蓝承载面和轻量阴影，复选框扩展到 44px 等效点击范围，并补齐键盘焦点与减少动态效果支持；最新前端资源为 `index-_zdsKYz3.js` / `index-CgxSctg6.css`。
+- 按参考图将最终选中态改为左侧黑色勾选框与整行中性浅灰背景，问题右对齐、回答保留正文布局，移除蓝色描边和光晕；最终前端资源为 `index-2lY0eEFe.js` / `index-K6rdjKCM.css`。
+- 分享协议新增 `turn_selections` 与 `include_question` / `include_answer`，旧 `turn_indexes` 和 schema v1 快照保持兼容；仅选问题不会公开回答或文件，仅选回答不会公开问题。
+- 生产 `py_compile` 与分享专项测试通过（`5 passed`）；本次唯一一次前端构建通过（627 个模块），资源为 `index-C6K-ipBE.js`、`index-BvoehRvU.css` 和 `answerChartRuntime-CvBwvmlO.js`。
+- 前后端源码、测试、文档和前端产物已部署，gateway 重启一次，nginx 未修改或 reload；最终两服务 active，首页/health/auth 为 200/200/401，新资源 200 且 MIME 正确，新进程无错误。
+- 生产浏览器加载新入口且无 warning/error；因无用户登录态，未执行登录后的选择与阴影实景点击。未产生非 Git backup，未执行 commit/push。
+- 详见前后端 `docs/releases/2026-07-31-对话分享独立选择与高亮-v1.zh-CN.md`。
+
+## 2026-07-31：工作面板产物文案（✅ 已部署）
+
+- Agent 工作面板“生成文件”标题改为“产物”，空状态同步改为“本次对话暂无产物”；文件汇总、下载和接口行为不变。
+- 本次唯一一次前端构建通过（627 个模块），资源为 `index-7-1Htz82.js`、`index-CPrEidWD.css` 和 `answerChartRuntime-CvBwvmlO.js`。
+- 仅发布前端源码、release 文档和可重建产物；gateway 未重启，nginx 未修改或 reload，未产生非 Git backup，未执行 commit/push。
+- 最终 gateway/nginx active，首页/health/auth 为 200/200/401，新 JS/CSS 为 200 且 MIME 正确；生产浏览器加载新入口且无 warning/error，因无登录态未执行工作面板实景点击。
+- 详见前端 `docs/releases/2026-07-31-工作面板产物文案-v1.zh-CN.md`。
+
+## 2026-07-30：知识库编辑弹窗视觉精修（✅ 已部署）
+
+- 后台知识库编辑弹窗改为固定标题栏/操作栏和中部滚动表单，基础信息与索引检索分区展示；统一图标、边框、焦点、数值单位、模型入口和唯一主操作层级。
+- 桌面弹窗稳定为最大 `760 × 720px`，移动端字段与操作按钮不小于 `44px`；保存逻辑、字段语义、知识库接口、文档数据和索引行为未修改。
+- 差异检查与本任务唯一一次前端构建通过（627 个模块）；新资源为 `index-CxmjENsV.js`、`index-CPrEidWD.css` 和 `answerChartRuntime-CvBwvmlO.js`。
+- 前端源码、文档和资源已部署；gateway 未重启，nginx 未修改或 reload。发布时 `dist/assets` 权限一度继承为 `0700`，已恢复 `0755`。
+- 最终两服务 active，首页/health/auth 为 200/200/401，新资源 200 且 MIME 正确；生产浏览器在 1280px/375px 无横向溢出且无 warning/error。无管理员登录态，未验收登录后弹窗实景。
+- 未修改非 Git 配置、凭据或用户数据，不产生 backup；未执行 commit/push。
+- 详见前端 `docs/releases/2026-07-30-知识库编辑弹窗视觉精修-v1.zh-CN.md`。
+
+## 2026-07-30：知识库卡片操作图标统一（✅ 已部署）
+
+- 后台知识库卡片的编辑、文档管理、重建索引和删除操作统一为现有线性 SVG，移除 Unicode 字符与 PNG 混用；补齐一致按钮尺寸、危险色、键盘焦点、动态可访问名称和移动端 `44 × 44px` 触控面积。
+- 差异检查与本任务唯一一次前端构建通过（627 个模块）；新资源为 `index-Bo6mkH_j.js`、`index-BDFlxjfM.css` 和 `answerChartRuntime-CvBwvmlO.js`。
+- 前端源码、文档和资源已部署，gateway 未重启，nginx 未修改或 reload；最终两服务 active，首页/health/auth 为 200/200/401，新资源 200 且 MIME 正确，生产浏览器加载新入口、无横向溢出且无 warning/error。
+- 当前无管理员登录态，未输入生产凭据，浏览器验收不包含登录后的知识库卡片实景；未修改非 Git 配置、凭据或用户数据，不产生 backup；未执行 commit/push。
+- 详见前端 `docs/releases/2026-07-30-知识库卡片操作图标统一-v1.zh-CN.md`。
+
 ## 2026-07-30：后台技能目录刷新性能修复（✅ 已部署）
 
 - `/v1/toolsets` 不再为 `vision` 配置状态解析真实 Provider，避免 OpenRouter 异常和 Nous 未认证时每次列表请求等待约 15 秒。
@@ -1305,6 +1353,7 @@ WorkBuddy 式「专家」= **配置模板**（非常驻 Agent，运行时按配�
 - 详见 `docs/releases/2026-07-02-自动化导出与专家排序修复-v1.zh-CN.md`。
 
 ---
+
 
 
 # 2026-07-22 用户级业务工作流 Skill
