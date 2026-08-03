@@ -1,5 +1,40 @@
 # 工作总结：Hermes-2 后端 + prototype-front-2 前端联调与功能建设
 
+## 2026-08-03：定时任务审批上下文隔离（✅ 已部署）
+
+- 审批系统新增进程内隔离的 cron `ContextVar`，`run_job()` 在主执行段绑定并于 `finally` 恢复；上下文随 worker 传播，但不会污染同进程的网页 API Run。
+- 严格删除 `HERMES_CRON_SESSION` 环境变量兼容；旧变量单独存在时不再具有 cron 身份，也不能覆盖明确的 `platform=api_server` 上下文。
+- 危险命令、组合 guard 和 `execute_code` 统一使用新 cron 身份；新增成功/异常清理、旧变量失效、cron/API 并发及 API 人工审批事件回归测试，并修正审批专项测试的固定 session 拒绝状态隔离。
+- 本地 `py_compile` 通过；生产 `py_compile` 与相关专项测试 `163 passed`。扩大测试发现的 4 个剩余失败属于既有定时会话化 mock、tick 并发和 WhatsApp Cloud 路由差异，不涉及本次审批上下文路径。
+- 后端源码、测试和文档已部署，gateway 重启一次，nginx 未修改或 reload；最终两服务 active，首页/health/auth 为 `200/200/401`，新进程无持续错误。
+- 未修改非 Git 配置、凭据或用户数据，不产生 backup；未执行 commit/push。
+- 详见 `docs/releases/2026-08-03-定时任务审批上下文隔离-v1.zh-CN.md`。
+
+## 2026-08-03：单次审批生产复测与审批绕过定位
+
+- 复核 `BUG-QA-002` 的“仅本次允许后再次出现审批”：当前协议中 `once` 只授权当前一个工具调用，不缓存到同一 Run 的下一次独立调用。隔离实测第一次调用在 `once` 后只产生 1 个 `approval_id` 且正常返回；第二次独立调用产生新的 `approval_id`，而 `session` 选择下连续两次调用只产生 1 个审批。前端运行时实测相同 `approval_id` 连续投递只入队一次，完成后再被 SSE/状态轮询重放也不会重新弹出。现有 QA 记录未保留两次 `approval_id` 和工具调用 ID，不能据此确认是同一次调用重复弹窗。
+- 生产普通用户 `u1001` 使用 GLM-5.2 多次严格触发单个 `execute_code`；最新一次只产生工具调用 `call_bebb77d0bdbc4b2d9eebcefa`，工具成功且 Run 返回最终回答，但 `approvals.mode=manual` 下从未出现第一次审批。独立 `terminal` 用例确认该工具未挂载，模型未执行命令；此前无损命令用例被模型改用一次 `execute_code` 后同样直接完成。默认 `deepseek-v4-pro` 在工具调用前因 Provider `402 Insufficient Balance` 失败，不计入审批结果。
+- 已确认 gateway 实际运行 `/data/project/ai/app` 当前源码，未启用 `HERMES_YOLO_MODE`、`HERMES_GATEWAY_SESSION` 或 `HERMES_EXEC_ASK` 启动环境。根因定位为 gateway 内置 cron ticker 与网页 API 共用同一 Python 进程：`cron.scheduler.run_job()` 执行 `os.environ["HERMES_CRON_SESSION"] = "1"` 后从不恢复；首个定时任务运行后，该进程内所有网页 Run 都被审批 guard 优先误判为 cron。当前 `approvals.cron_mode=approve`，因此 `execute_code` 直接放行且不产生审批事件。最小复现确认即使 `platform=api_server` 上下文完整，只要残留该全局变量，`_is_gateway_approval_context()` 仍返回 `False`、guard 返回 approved。该审批绕过优先级高于原“重复审批”记录。
+- 生产审批专项测试执行 50 项：47 通过、3 失败；失败来自 `test_execute_code_approval_cluster.py` 的固定 session key 未清理前序 `execute_code` 拒绝状态，后续 timeout、missing-notify 和 smart-mode 用例读到 `previously_denied`，属于测试隔离缺陷，不是本次真实浏览器链路的直接证据。随后单独执行 one-shot、session、无 ACK 等待、并发审批精确 ID 和 ACK 精确匹配 5 个关键用例，结果 `5 passed`。
+- 测试前对本次会触及的 Session、响应库、登录会话库和 `u1001` 会话索引建立非 Git backup：`/usr/local/lib/agent-deploy/backups/approval-once-e2e-20260803_104815`，目录权限 0700、文件权限 0600。
+- 已精确清理本次两轮诊断产生的 3 个测试 Session、15 条消息和 5 个 Run 投影；无损命令目标仍不存在，未改生产配置、凭据或其他用户数据。
+- 本次只做生产诊断和同步本条 `WORK.md` 记录；未修改前后端代码，未构建、未部署、未重启 gateway、未 reload nginx，未执行 commit/push。
+
+## 2026-07-31：定时任务会话化与自动化页面重构（✅ 已部署）
+
+- 同一定时任务的定时执行、立即运行和后续人工追问统一追加到稳定 Session `cron_<job_id>`；SessionDB 只记录用户配置提示词，不展示内部 cron 指令。
+- 新增归属校验后的任务会话物化接口，首次执行完成后可从详情“继续追问”进入同一对话；删除任务同步清理 Session 和前台会话索引，旧 Markdown 记录保持只读且不迁移。
+- 自动化首页只保留“我的定时任务”行式列表；模板移入两步新建弹窗，详情改为桌面右侧抽屉和移动端全屏详情。
+- 自动化配置的频率选择器增加绿色勾选、边框和 `aria-pressed`，执行时间、执行日期、下次执行改为分层布局；星期按钮在手机端两列换行，相关控件均不小于 44px。
+- 修复从任务详情点击“编辑”后详情抽屉未关闭、与编辑弹窗重叠的问题；计划解析成功后先关闭详情，编辑弹窗保持唯一模态层，关闭后回到任务列表。
+- 本地 `py_compile` 与最新前端构建通过（627 模块）；生产专项测试 `63 passed`，最新资源为 `index-BIZPAL3z.js`、`index-B0Em6YUN.css` 和 `answerChartRuntime-CvBwvmlO.js`。
+- 生产浏览器验证列表、详情、两步创建、1440px/375px/667×375 响应式和 44px 操作高度，无横向溢出或控制台错误；未保存、删除或立即运行真实任务。
+- 频率视觉修正后再次验证三档频率与星期按钮的选中/取消标识、44px 控件高度及 1440px/375px/667×375 布局；无横向溢出或控制台 warning/error，截图接口仍超时，改用 DOM 和实际计算样式验收。
+- 生产浏览器复现“国内日报详情 → 编辑”，确认详情遮罩关闭后仅保留一个编辑 dialog，关闭编辑后回到列表；未保存真实任务，无横向溢出或控制台 warning/error。
+- 前后端源码、测试、文档和前端资源已部署，gateway 重启一次，nginx 未修改或 reload；最终两服务 active，首页/health/auth 为 200/200/401，新资源 200 且 MIME 正确，新进程无 error。
+- 未修改非 Git 配置、凭据或用户数据，不产生 backup；未执行 commit/push。
+- 详见前后端 `docs/releases/2026-07-31-定时任务会话化-v1.zh-CN.md`。
+
 ## 2026-07-31：生产全量测试执行与用例回填
 
 - 按生产测试表执行并回填 114 条用例：55 通过、7 失败、1 阻塞、51 未执行或跳过；结果文件为 `TL-Agent-production-QA-20260731.xlsx`。

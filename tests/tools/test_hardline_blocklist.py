@@ -18,6 +18,8 @@ from tools.approval import (
     disable_session_yolo,
     enable_session_yolo,
     reset_current_session_key,
+    reset_current_cron_session,
+    set_current_cron_session,
     set_current_session_key,
 )
 
@@ -171,6 +173,15 @@ def clean_session(monkeypatch):
         reset_current_session_key(token)
 
 
+@pytest.fixture
+def cron_context():
+    token = set_current_cron_session()
+    try:
+        yield
+    finally:
+        reset_current_cron_session(token)
+
+
 def test_check_dangerous_command_blocks_hardline(clean_session):
     result = check_dangerous_command("rm -rf /", "local")
     assert result["approved"] is False
@@ -223,7 +234,9 @@ def test_approvals_mode_off_cannot_bypass_hardline(clean_session, monkeypatch, t
     assert result.get("hardline") is True
 
 
-def test_cron_approve_mode_cannot_bypass_hardline(clean_session, monkeypatch):
+def test_cron_approve_mode_cannot_bypass_hardline(
+    clean_session, monkeypatch, cron_context
+):
     """Cron sessions with cron_mode=approve must not bypass hardline."""
     monkeypatch.setenv("HERMES_CRON_SESSION", "1")
     import tools.approval as approval_mod

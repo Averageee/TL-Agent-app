@@ -3,6 +3,8 @@
 import json
 import logging
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, patch, MagicMock
 
 import pytest
@@ -875,6 +877,11 @@ class TestRunJobSessionPersistence:
             "prompt": "hello",
         }
         fake_db = MagicMock()
+        existing_history = [
+            {"role": "user", "content": "earlier prompt"},
+            {"role": "assistant", "content": "earlier answer"},
+        ]
+        fake_db.get_messages_as_conversation.return_value = existing_history
 
         with patch("cron.scheduler._hermes_home", tmp_path), \
              patch("cron.scheduler._resolve_origin", return_value=None), \
@@ -891,7 +898,15 @@ class TestRunJobSessionPersistence:
              ), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
-            mock_agent.run_conversation.return_value = {"final_response": "ok"}
+            cron_context_seen = []
+
+            def run_conversation(*args, **kwargs):
+                from tools.approval import is_current_cron_session
+
+                cron_context_seen.append(is_current_cron_session())
+                return {"final_response": "ok"}
+
+            mock_agent.run_conversation.side_effect = run_conversation
             mock_agent_cls.return_value = mock_agent
 
             success, output, final_response, error = run_job(job)
@@ -904,11 +919,15 @@ class TestRunJobSessionPersistence:
         kwargs = mock_agent_cls.call_args.kwargs
         assert kwargs["session_db"] is fake_db
         assert kwargs["platform"] == "cron"
-        assert kwargs["session_id"].startswith("cron_test-job_")
-        fake_db.end_session.assert_called_once()
-        call_args = fake_db.end_session.call_args
-        assert call_args[0][0].startswith("cron_test-job_")
-        assert call_args[0][1] == "cron_complete"
+        assert kwargs["session_id"] == "cron_test-job"
+        fake_db.get_messages_as_conversation.assert_called_once_with("cron_test-job")
+        run_kwargs = mock_agent.run_conversation.call_args.kwargs
+        assert run_kwargs["conversation_history"] == existing_history
+        assert run_kwargs["persist_user_message"] == "hello"
+        assert cron_context_seen == [True]
+        from tools.approval import is_current_cron_session
+        assert is_current_cron_session() is False
+        fake_db.end_session.assert_not_called()
         fake_db.close.assert_called_once()
         mock_agent.close.assert_called_once()
 
@@ -945,9 +964,10 @@ class TestRunJobSessionPersistence:
 
         fake_db.set_session_title.assert_called_once()
         sid, title = fake_db.set_session_title.call_args[0]
-        assert sid.startswith("cron_test-job_")
+        assert sid == "cron_test-job"
         assert "IMPORTANT" not in title
         assert title.startswith("Morning digest")
+        assert title.endswith("test-job")
 
     def test_run_job_closes_agent_on_failure_to_prevent_fd_leak(self, tmp_path):
         # Regression: if ``run_conversation`` raises, the ephemeral cron
@@ -975,7 +995,14 @@ class TestRunJobSessionPersistence:
              ), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
-            mock_agent.run_conversation.side_effect = RuntimeError("boom")
+
+            def fail_in_cron_context(*args, **kwargs):
+                from tools.approval import is_current_cron_session
+
+                assert is_current_cron_session() is True
+                raise RuntimeError("boom")
+
+            mock_agent.run_conversation.side_effect = fail_in_cron_context
             mock_agent_cls.return_value = mock_agent
 
             success, output, final_response, error = run_job(job)
@@ -983,7 +1010,72 @@ class TestRunJobSessionPersistence:
         assert success is False
         assert final_response == ""
         assert "RuntimeError: boom" in error
+        from tools.approval import is_current_cron_session
+        assert is_current_cron_session() is False
         mock_agent.close.assert_called_once()
+
+    def test_concurrent_api_execute_code_still_requires_approval(
+        self, tmp_path, monkeypatch
+    ):
+        """A live cron run must not classify a concurrent API turn as cron."""
+        from gateway.session_context import set_session_vars, clear_session_vars
+        from tools import approval as approval_mod
+
+        job = {"id": "concurrent-job", "name": "cron", "prompt": "wait"}
+        fake_db, patches = self._make_run_job_patches(tmp_path)
+        cron_started = threading.Event()
+        release_cron = threading.Event()
+
+        def run_cron_conversation(*args, **kwargs):
+            assert approval_mod.is_current_cron_session() is True
+            cron_started.set()
+            assert release_cron.wait(timeout=5)
+            return {"final_response": "ok"}
+
+        monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+        monkeypatch.setattr(approval_mod, "_get_approval_mode", lambda: "manual")
+        monkeypatch.setattr(approval_mod, "_get_cron_approval_mode", lambda: "approve")
+
+        with patches[0], patches[1], patches[2], patches[3], patches[4], \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.side_effect = run_cron_conversation
+            mock_agent_cls.return_value = mock_agent
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                cron_future = executor.submit(run_job, job)
+                assert cron_started.wait(timeout=5)
+                approval_events = []
+                session_key = "concurrent-api-session"
+                session_tokens = set_session_vars(
+                    platform="api_server", session_key=session_key
+                )
+                approval_token = approval_mod.set_current_session_key(session_key)
+
+                def approve_once(data):
+                    approval_events.append(dict(data))
+                    approval_mod.resolve_gateway_approval(
+                        session_key,
+                        "once",
+                        approval_id=data["approval_id"],
+                    )
+
+                approval_mod.register_gateway_notify(session_key, approve_once)
+                try:
+                    result = approval_mod.check_execute_code_guard(
+                        "print('api')", "local"
+                    )
+                finally:
+                    approval_mod.unregister_gateway_notify(session_key)
+                    approval_mod.reset_current_session_key(approval_token)
+                    clear_session_vars(session_tokens)
+                    release_cron.set()
+
+                assert result["approved"] is True
+                assert result.get("user_approved") is True
+                assert len(approval_events) == 1
+                assert approval_mod.is_current_cron_session() is False
+                assert cron_future.result(timeout=5)[0] is True
 
     def test_run_job_reaps_stale_auxiliary_clients_per_tick(self, tmp_path):
         # Regression: auxiliary clients bound to the cron worker's dead

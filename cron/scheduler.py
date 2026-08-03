@@ -12,6 +12,7 @@ import asyncio
 import atexit
 import concurrent.futures
 import contextvars
+import functools
 import json
 import logging
 import os
@@ -1483,17 +1484,23 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         logger.info("Job '%s': script produced no output, skipping AI call.", job_name)
         return True, "", SILENT_MARKER, None
     origin = _resolve_origin(job)
-    _cron_session_id = f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}"
+    # A scheduled task is a long-lived conversation. Every tick reuses the
+    # same deterministic session so scheduled runs and later web follow-ups
+    # share one transcript.
+    _cron_session_id = f"cron_{job_id}"
+    _conversation_history = []
+    if _session_db:
+        try:
+            _loaded_history = _session_db.get_messages_as_conversation(_cron_session_id)
+            if isinstance(_loaded_history, list):
+                _conversation_history = _loaded_history
+        except Exception as e:
+            logger.warning("Job '%s': failed to load cron conversation history: %s", job_id, e)
 
     logger.info("Running job '%s' (ID: %s)", job_name, job_id)
     logger.info("Prompt: %s", prompt[:100])
 
     agent = None
-
-    # Mark this as a cron session so the approval system can apply cron_mode.
-    # This env var is process-wide and persists for the lifetime of the
-    # scheduler process — every job this process runs is a cron job.
-    os.environ["HERMES_CRON_SESSION"] = "1"
 
     # Use ContextVars for per-job session/delivery state so parallel jobs
     # don't clobber each other's targets (os.environ is process-global).
@@ -1562,6 +1569,11 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
     if _job_workdir:
         os.environ["TERMINAL_CWD"] = _job_workdir
         logger.info("Job '%s': using workdir %s", job_id, _job_workdir)
+
+    # Keep cron identity local to this run: gateway API requests execute in
+    # the same process and must retain their own approval context.
+    from tools.approval import set_current_cron_session, reset_current_cron_session
+    _cron_context_token = set_current_cron_session()
 
     try:
         # Re-read .env and config.yaml fresh every run so provider/key
@@ -1788,7 +1800,13 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         # env passthrough registrations) when the cron run hops into the worker
         # thread used for inactivity timeout monitoring.
         _cron_context = contextvars.copy_context()
-        _cron_future = _cron_pool.submit(_cron_context.run, agent.run_conversation, prompt)
+        _run_cron_conversation = functools.partial(
+            agent.run_conversation,
+            prompt,
+            conversation_history=_conversation_history,
+            persist_user_message=str(job.get("prompt") or prompt),
+        )
+        _cron_future = _cron_pool.submit(_cron_context.run, _run_cron_conversation)
         _inactivity_timeout = False
         try:
             if _cron_inactivity_limit is None:
@@ -1919,6 +1937,7 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         return False, output, "", error_msg
 
     finally:
+        reset_current_cron_session(_cron_context_token)
         # Restore TERMINAL_CWD to whatever it was before this job ran.  We
         # only ever mutate it when the job has a workdir; see the setup block
         # at the top of run_job for the serialization guarantee.
@@ -1936,18 +1955,14 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             # sidebars/history show a meaningful label instead of the injected
             # "[IMPORTANT: …]" hint that is the session's first message. Set here
             # (not at create time) so the agent's own INSERT keeps model /
-            # system_prompt; this only UPDATEs the title column. The run-time
-            # suffix keeps it unique against the sessions.title index across runs.
+            # system_prompt; this only UPDATEs the title column. The job id keeps
+            # the stable title unique without changing it per run.
             try:
                 _title_base = " ".join(job_name.split())[:60].strip() or f"cron {job_id}"
-                _cron_title = f"{_title_base} · {_hermes_now().strftime('%b %d %H:%M')}"
+                _cron_title = f"{_title_base} · {job_id}"
                 _session_db.set_session_title(_cron_session_id, _cron_title)
             except (Exception, KeyboardInterrupt) as e:
                 logger.debug("Job '%s': failed to set cron session title: %s", job_id, e)
-            try:
-                _session_db.end_session(_cron_session_id, "cron_complete")
-            except (Exception, KeyboardInterrupt) as e:
-                logger.debug("Job '%s': failed to end session: %s", job_id, e)
             try:
                 _session_db.close()
             except (Exception, KeyboardInterrupt) as e:

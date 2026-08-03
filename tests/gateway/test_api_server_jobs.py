@@ -60,6 +60,7 @@ def _create_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_get("/api/jobs/{job_id}", adapter._handle_get_job)
     app.router.add_patch("/api/jobs/{job_id}", adapter._handle_update_job)
     app.router.add_delete("/api/jobs/{job_id}", adapter._handle_delete_job)
+    app.router.add_get("/api/jobs/{job_id}/conversation", adapter._handle_job_conversation)
     app.router.add_post("/api/jobs/{job_id}/pause", adapter._handle_pause_job)
     app.router.add_post("/api/jobs/{job_id}/resume", adapter._handle_resume_job)
     app.router.add_post("/api/jobs/{job_id}/run", adapter._handle_run_job)
@@ -461,6 +462,13 @@ class TestDeleteJob:
         """DELETE /api/jobs/{id} returns ok."""
         app = _create_app(adapter)
         mock_remove = MagicMock(return_value=True)
+        mock_db = MagicMock()
+        adapter._session_db = mock_db
+        adapter._read_web_conversation_tasks = MagicMock(return_value=[
+            {"conversation": {"sessionId": f"cron_{VALID_JOB_ID}"}},
+            {"conversation": {"sessionId": "ordinary-session"}},
+        ])
+        adapter._write_web_conversation_tasks = MagicMock()
         async with TestClient(TestServer(app)) as cli:
             with patch(
                 f"{_MOD}._CRON_AVAILABLE", True
@@ -473,7 +481,13 @@ class TestDeleteJob:
                 assert resp.status == 200
                 data = await resp.json()
                 assert data["ok"] is True
+                assert data["cleanup_warnings"] == []
                 mock_remove.assert_called_once_with(VALID_JOB_ID)
+                mock_db.delete_session.assert_called_once_with(f"cron_{VALID_JOB_ID}")
+                adapter._write_web_conversation_tasks.assert_called_once_with(
+                    "u1001",
+                    [{"conversation": {"sessionId": "ordinary-session"}}],
+                )
 
     @pytest.mark.asyncio
     async def test_delete_job_not_found(self, adapter):
@@ -488,6 +502,60 @@ class TestDeleteJob:
             ):
                 resp = await cli.delete(f"/api/jobs/{VALID_JOB_ID}")
                 assert resp.status == 404
+
+
+class TestJobConversation:
+    @pytest.mark.asyncio
+    async def test_materializes_stable_cron_conversation(self, adapter):
+        app = _create_app(adapter)
+        mock_db = MagicMock()
+        mock_db.get_session.return_value = {"id": f"cron_{VALID_JOB_ID}", "model": "test-model"}
+        mock_db.get_messages_as_conversation.return_value = [
+            {"role": "user", "content": "configured prompt"},
+            {"role": "assistant", "content": "first result"},
+            {"role": "user", "content": "follow-up"},
+            {"role": "assistant", "content": "follow-up result"},
+        ]
+        adapter._session_db = mock_db
+        adapter._read_web_conversation_tasks = MagicMock(return_value=[
+            {"conversation": {"sessionId": f"cron_{VALID_JOB_ID}"}, "title": "stale"},
+            {"conversation": {"sessionId": "ordinary-session"}, "title": "keep"},
+        ])
+        adapter._write_web_conversation_tasks = MagicMock()
+
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+            ):
+                resp = await cli.get(f"/api/jobs/{VALID_JOB_ID}/conversation")
+                assert resp.status == 200
+                data = await resp.json()
+        task = data["task"]
+        assert task["automationJobId"] == VALID_JOB_ID
+        assert task["conversation"]["sessionId"] == f"cron_{VALID_JOB_ID}"
+        assert [turn["user"] for turn in task["conversation"]["turns"]] == [
+            "configured prompt", "follow-up",
+        ]
+        saved = adapter._write_web_conversation_tasks.call_args.args[1]
+        assert saved[0] == task
+        assert [item["conversation"]["sessionId"] for item in saved] == [
+            f"cron_{VALID_JOB_ID}", "ordinary-session",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_returns_controlled_empty_state_before_first_run(self, adapter):
+        app = _create_app(adapter)
+        mock_db = MagicMock()
+        mock_db.get_session.return_value = None
+        adapter._session_db = mock_db
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+            ):
+                resp = await cli.get(f"/api/jobs/{VALID_JOB_ID}/conversation")
+                assert resp.status == 404
+                data = await resp.json()
+        assert data["error"]["code"] == "job_conversation_not_ready"
 
 
 # ---------------------------------------------------------------------------

@@ -8812,6 +8812,171 @@ FETCH FIRST 10001 ROWS ONLY
             return None, web.json_response({"error": "Job not found"}, status=404)
         return owner, None
 
+    @staticmethod
+    def _cron_conversation_session_id(job_id: str) -> str:
+        return f"cron_{job_id}"
+
+    def _read_web_conversation_tasks(self, user: str) -> List[Dict[str, Any]]:
+        path = self._web_conv_path(user)
+        if not path.exists():
+            return []
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, list):
+            raise ValueError("conversation store must contain a list")
+        return [item for item in loaded if isinstance(item, dict)]
+
+    def _write_web_conversation_tasks(self, user: str, tasks: List[Dict[str, Any]]) -> None:
+        path = self._web_conv_path(user)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(tasks, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+
+    def _cron_conversation_task(self, job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        job_id = str(job.get("id") or "")
+        session_id = self._cron_conversation_session_id(job_id)
+        db = self._ensure_session_db()
+        if db is None:
+            raise RuntimeError("Session database unavailable")
+        session = db.get_session(session_id)
+        if not session:
+            return None
+
+        messages = db.get_messages_as_conversation(session_id)
+        turns: List[Dict[str, Any]] = []
+        current_turn: Optional[Dict[str, Any]] = None
+        for message in messages if isinstance(messages, list) else []:
+            if not isinstance(message, dict):
+                continue
+            role = message.get("role")
+            text = self._llm_text_content(message.get("content"))
+            if role == "user" and text is not None:
+                if current_turn and current_turn.get("answer") is not None:
+                    turns.append(current_turn)
+                current_turn = {"user": text, "answer": None}
+            elif (
+                role == "assistant"
+                and current_turn is not None
+                and not message.get("tool_calls")
+                and text is not None
+            ):
+                current_turn["answer"] = text
+        if current_turn and current_turn.get("answer") is not None:
+            turns.append(current_turn)
+        if not turns:
+            return None
+
+        history: List[Dict[str, str]] = []
+        ui_turns: List[Dict[str, Any]] = []
+        for turn in turns:
+            user_text = str(turn["user"])
+            answer_text = str(turn["answer"])
+            history.extend((
+                {"role": "user", "content": user_text},
+                {"role": "assistant", "content": answer_text},
+            ))
+            ui_turns.append({
+                "user": user_text,
+                "process": [],
+                "reasoningText": "",
+                "answer": answer_text,
+                "status": "done",
+                "error": "",
+                "expanded": False,
+                "artifacts": [],
+                "historyRecorded": True,
+            })
+
+        schedule = str(job.get("schedule_display") or "").strip()
+        model = str(session.get("model") or "")
+        return {
+            "automationJobId": job_id,
+            "title": str(job.get("name") or "定时任务"),
+            "summary": f"定时任务{f' · {schedule}' if schedule else ''}",
+            "time": "自动化",
+            "status": "done",
+            "conversation": {
+                "live": True,
+                "sessionId": session_id,
+                "history": history,
+                "turns": ui_turns,
+                "knowledgeBase": None,
+                "expert": None,
+                "instructions": "",
+                "model": model,
+                "modelLabel": model or "Auto",
+                "toolsets": [],
+                "skills": [],
+                "skillInputs": {},
+                "skillObjects": [],
+                "teamMembers": [],
+                "knowledgeBases": [],
+                "attachments": [],
+                "attachmentIds": [],
+            },
+        }
+
+    def _cron_conversation_is_ready(self, job_id: str) -> bool:
+        try:
+            db = self._ensure_session_db()
+            session_id = self._cron_conversation_session_id(job_id)
+            if db is None or not db.get_session(session_id):
+                return False
+            messages = db.get_messages_as_conversation(session_id)
+            return any(
+                isinstance(message, dict)
+                and message.get("role") == "assistant"
+                and not message.get("tool_calls")
+                and self._llm_text_content(message.get("content")) is not None
+                for message in (messages if isinstance(messages, list) else [])
+            )
+        except Exception as exc:
+            logger.debug("Cron conversation readiness unavailable for %s: %s", job_id, exc)
+            return False
+
+    async def _handle_job_conversation(self, request: "web.Request") -> "web.Response":
+        """GET /api/jobs/{job_id}/conversation — materialize one cron transcript for follow-up."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        cron_err = self._check_jobs_available()
+        if cron_err:
+            return cron_err
+        job_id, id_err = self._check_job_id(request)
+        if id_err:
+            return id_err
+        owner, owner_err = self._check_job_owned(request, job_id)
+        if owner_err is not None:
+            return owner_err
+        job = _cron_get(job_id)
+        try:
+            task = self._cron_conversation_task(job)
+            if task is None:
+                return web.json_response(
+                    _openai_error(
+                        "该任务尚未产生可追问的对话",
+                        code="job_conversation_not_ready",
+                    ),
+                    status=404,
+                )
+            tasks = self._read_web_conversation_tasks(owner)
+            session_id = task["conversation"]["sessionId"]
+            tasks = [
+                item for item in tasks
+                if not (
+                    isinstance(item.get("conversation"), dict)
+                    and item["conversation"].get("sessionId") == session_id
+                )
+            ]
+            self._write_web_conversation_tasks(owner, [task, *tasks])
+            return web.json_response({"task": task}, headers={"Cache-Control": "no-store"})
+        except (OSError, json.JSONDecodeError, TypeError, ValueError, RuntimeError) as exc:
+            logger.warning("[api_server] failed to materialize cron conversation %s: %s", job_id, exc)
+            return web.json_response(
+                _openai_error("任务对话暂不可用", code="job_conversation_unavailable"),
+                status=500,
+            )
+
     async def _handle_list_jobs(self, request: "web.Request") -> "web.Response":
         """GET /api/jobs — list cron jobs owned by the current 工号."""
         auth_err = self._check_auth(request)
@@ -8826,7 +8991,10 @@ FETCH FIRST 10001 ROWS ONLY
         try:
             include_disabled = request.query.get("include_disabled", "").lower() in {"true", "1"}
             jobs = _cron_list(include_disabled=include_disabled)
-            jobs = [j for j in jobs if (j.get("owner") or "") == owner]  # 按工号隔离
+            jobs = [dict(j) for j in jobs if (j.get("owner") or "") == owner]  # 按工号隔离
+            for job in jobs:
+                if self._cron_conversation_is_ready(str(job.get("id") or "")):
+                    job["conversation_ready"] = True
             return web.json_response({"jobs": jobs})
         except Exception as e:
             return web.json_response({"error": str(e)}, status=500)
@@ -9020,14 +9188,37 @@ FETCH FIRST 10001 ROWS ONLY
         job_id, id_err = self._check_job_id(request)
         if id_err:
             return id_err
-        _job_owner, owner_err = self._check_job_owned(request, job_id)
+        job_owner, owner_err = self._check_job_owned(request, job_id)
         if owner_err is not None:
             return owner_err
         try:
             success = _cron_remove(job_id)
             if not success:
                 return web.json_response({"error": "Job not found"}, status=404)
-            return web.json_response({"ok": True})
+            session_id = self._cron_conversation_session_id(job_id)
+            cleanup_warnings = []
+            try:
+                db = self._ensure_session_db()
+                if db is not None:
+                    db.delete_session(session_id)
+            except Exception as exc:
+                logger.warning("[api_server] failed to delete cron session %s: %s", session_id, exc)
+                cleanup_warnings.append("session")
+            try:
+                tasks = self._read_web_conversation_tasks(job_owner)
+                retained = [
+                    item for item in tasks
+                    if not (
+                        isinstance(item.get("conversation"), dict)
+                        and item["conversation"].get("sessionId") == session_id
+                    )
+                ]
+                if len(retained) != len(tasks):
+                    self._write_web_conversation_tasks(job_owner, retained)
+            except Exception as exc:
+                logger.warning("[api_server] failed to remove cron web conversation %s: %s", session_id, exc)
+                cleanup_warnings.append("web_conversation")
+            return web.json_response({"ok": True, "cleanup_warnings": cleanup_warnings})
         except Exception as e:
             return web.json_response({"error": str(e)}, status=500)
 
@@ -9176,7 +9367,7 @@ FETCH FIRST 10001 ROWS ONLY
         owner_key = (owner or job.get("owner") or "").strip()
         job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
         run_id = f"run_{uuid.uuid4().hex}"
-        session_id = f"cron_{job_id}_runnow_{uuid.uuid4().hex[:8]}"
+        session_id = self._cron_conversation_session_id(job_id)
         # 审批/yolo 作用域用 run 唯一 key(不是工号),否则给工号开 session-yolo
         # 会波及该工号并发的聊天。uid/记忆隔离另走 owner_key(见 set_session_vars)。
         approval_session_key = run_id
@@ -9272,10 +9463,12 @@ FETCH FIRST 10001 ROWS ONLY
                         # session_key(=run_id),不影响该工号的并发聊天;硬底线危险操作仍拦。
                         enable_session_yolo(approval_session_key)
                         register_gateway_notify(approval_session_key, _approval_notify)
+                        conversation_history = self._conversation_history_for_session(session_id)
                         return agent.run_conversation(
                             user_message=built,
-                            conversation_history=[],
+                            conversation_history=conversation_history,
                             task_id=session_id,
+                            persist_user_message=str(job.get("prompt") or built),
                         )
                     finally:
                         try:
@@ -11241,6 +11434,7 @@ FETCH FIRST 10001 ROWS ONLY
             self._app.router.add_post("/api/jobs/{job_id}/resume", self._handle_resume_job)
             self._app.router.add_post("/api/jobs/{job_id}/run", self._handle_run_job)
             self._app.router.add_get("/api/jobs/{job_id}/output", self._handle_job_output)
+            self._app.router.add_get("/api/jobs/{job_id}/conversation", self._handle_job_conversation)
             self._app.router.add_post("/api/jobs/{job_id}/run-now", self._handle_run_job_now)
             # Structured event streaming
             self._app.router.add_post("/v1/runs", self._handle_runs)

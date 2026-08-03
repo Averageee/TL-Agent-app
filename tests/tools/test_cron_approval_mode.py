@@ -8,6 +8,8 @@ from tools.approval import (
     check_all_command_guards,
     check_dangerous_command,
     detect_dangerous_command,
+    reset_current_cron_session,
+    set_current_cron_session,
 )
 
 
@@ -20,6 +22,15 @@ def _clear_approval_state():
     approval_module._permanent_approved.clear()
     approval_module.clear_session("default")
     approval_module.clear_session("test-session")
+
+
+@pytest.fixture
+def cron_context():
+    token = set_current_cron_session()
+    try:
+        yield
+    finally:
+        reset_current_cron_session(token)
 
 
 # ---------------------------------------------------------------------------
@@ -87,8 +98,9 @@ class TestCronApprovalModeParsing:
 # check_dangerous_command() with cron session
 # ---------------------------------------------------------------------------
 
+@pytest.mark.usefixtures("cron_context")
 class TestCronDenyMode:
-    """When HERMES_CRON_SESSION is set and cron_mode=deny, dangerous commands are blocked."""
+    """Cron context plus cron_mode=deny blocks dangerous commands."""
 
     def test_dangerous_command_blocked_in_cron_deny_mode(self, monkeypatch):
         monkeypatch.setenv("HERMES_CRON_SESSION", "1")
@@ -153,8 +165,9 @@ class TestCronDenyMode:
             assert "dangerous" in result["message"].lower() or "delete" in result["message"].lower()
 
 
+@pytest.mark.usefixtures("cron_context")
 class TestCronApproveMode:
-    """When HERMES_CRON_SESSION is set and cron_mode=approve, dangerous commands pass through."""
+    """Cron context plus cron_mode=approve allows dangerous commands."""
 
     def test_dangerous_command_allowed_in_cron_approve_mode(self, monkeypatch):
         monkeypatch.setenv("HERMES_CRON_SESSION", "1")
@@ -172,6 +185,7 @@ class TestCronApproveMode:
 # check_all_command_guards() with cron session
 # ---------------------------------------------------------------------------
 
+@pytest.mark.usefixtures("cron_context")
 class TestCronDenyModeAllGuards:
     """The combined guard function also respects cron_mode."""
 
@@ -220,7 +234,7 @@ class TestCronDenyModeAllGuards:
 class TestCronModeInteractions:
     """Cron mode should NOT interfere with other approval bypass mechanisms."""
 
-    def test_container_env_still_auto_approves(self, monkeypatch):
+    def test_container_env_still_auto_approves(self, monkeypatch, cron_context):
         """Docker/sandbox environments bypass approvals regardless of cron_mode."""
         monkeypatch.setenv("HERMES_CRON_SESSION", "1")
         monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
@@ -232,7 +246,7 @@ class TestCronModeInteractions:
             result = check_dangerous_command("rm -rf /", "docker")
             assert result["approved"]
 
-    def test_yolo_overrides_cron_deny(self, monkeypatch):
+    def test_yolo_overrides_cron_deny(self, monkeypatch, cron_context):
         """--yolo still bypasses cron_mode=deny for dangerous (non-hardline) commands."""
         monkeypatch.setenv("HERMES_CRON_SESSION", "1")
         monkeypatch.setenv("HERMES_YOLO_MODE", "1")
@@ -267,6 +281,7 @@ class TestCronModeInteractions:
         assert result["approved"]
 
 
+@pytest.mark.usefixtures("cron_context")
 class TestCronWithGatewayOrigin:
     """Cron jobs originating from a gateway platform must NOT be treated as gateway.
 
@@ -278,54 +293,39 @@ class TestCronWithGatewayOrigin:
     hanging the job instead of respecting approvals.cron_mode.
     """
 
-    def test_cron_with_telegram_origin_uses_cron_mode_not_gateway(self, monkeypatch):
-        """Cron + contextvar platform=telegram + cron_mode=deny → BLOCKED, not pending."""
-        monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+    @pytest.mark.parametrize(
+        ("platform", "cron_mode", "expected_approved"),
+        [
+            ("telegram", "deny", False),
+            ("discord", "approve", True),
+        ],
+    )
+    def test_gateway_origin_uses_cron_mode(
+        self, monkeypatch, platform, cron_mode, expected_approved
+    ):
         monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
         monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
-        monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
         monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
 
         from gateway.session_context import set_session_vars, clear_session_vars
-        tokens = set_session_vars(platform="telegram", chat_id="123")
+        tokens = set_session_vars(platform=platform, chat_id="123")
         try:
             from unittest.mock import patch as mock_patch
-            with mock_patch("tools.approval._get_cron_approval_mode", return_value="deny"):
+            with mock_patch(
+                "tools.approval._get_cron_approval_mode", return_value=cron_mode
+            ):
                 result = check_dangerous_command("rm -rf /tmp/stuff", "local")
-                # Cron-mode path: BLOCKED message, NOT pending/approval_required.
-                assert not result["approved"]
-                assert "BLOCKED" in result["message"]
-                assert "cron_mode" in result["message"]
+                assert result["approved"] is expected_approved
                 assert result.get("status") != "approval_required"
+                if not expected_approved:
+                    assert "BLOCKED" in result["message"]
+                    assert "cron_mode" in result["message"]
         finally:
             clear_session_vars(tokens)
 
-    def test_cron_with_telegram_origin_approve_mode_allows(self, monkeypatch):
-        """Cron + contextvar platform=telegram + cron_mode=approve → allowed via cron path."""
-        monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+    def test_combined_guard_uses_cron_mode(self, monkeypatch):
         monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
         monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
-        monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
-        monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
-
-        from gateway.session_context import set_session_vars, clear_session_vars
-        tokens = set_session_vars(platform="discord", chat_id="456")
-        try:
-            from unittest.mock import patch as mock_patch
-            with mock_patch("tools.approval._get_cron_approval_mode", return_value="approve"):
-                result = check_dangerous_command("rm -rf /tmp/stuff", "local")
-                assert result["approved"]
-                # Should NOT be a gateway-approval response.
-                assert result.get("status") != "approval_required"
-        finally:
-            clear_session_vars(tokens)
-
-    def test_cron_with_telegram_origin_combined_guard_uses_cron_mode(self, monkeypatch):
-        """check_all_command_guards must also honor cron_mode over gateway classification."""
-        monkeypatch.setenv("HERMES_CRON_SESSION", "1")
-        monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
-        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
-        monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
         monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
 
         from gateway.session_context import set_session_vars, clear_session_vars
@@ -339,3 +339,16 @@ class TestCronWithGatewayOrigin:
                 assert result.get("status") != "approval_required"
         finally:
             clear_session_vars(tokens)
+
+
+def test_legacy_cron_environment_variable_is_ignored(monkeypatch):
+    """A process-global variable must not override an API request context."""
+    monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+    from gateway.session_context import set_session_vars, clear_session_vars
+
+    tokens = set_session_vars(platform="api_server")
+    try:
+        assert approval_module.is_current_cron_session() is False
+        assert approval_module._is_gateway_approval_context() is True
+    finally:
+        clear_session_vars(tokens)

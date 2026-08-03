@@ -25,6 +25,15 @@ from tools import approval as A
 from tools.thread_context import propagate_context_to_thread
 
 
+@pytest.fixture
+def cron_context():
+    token = A.set_current_cron_session()
+    try:
+        yield
+    finally:
+        A.reset_current_cron_session(token)
+
+
 # ---------------------------------------------------------------------------
 # 1. Context + callback propagation helper
 # ---------------------------------------------------------------------------
@@ -119,6 +128,7 @@ def gw_session(monkeypatch):
     with A._lock:
         A._gateway_queues.pop(session_key, None)
         A._gateway_notify_cbs.pop(session_key, None)
+        A._session_denied_tools.pop(session_key, None)
     try:
         yield session_key
     finally:
@@ -126,6 +136,7 @@ def gw_session(monkeypatch):
         with A._lock:
             A._gateway_queues.pop(session_key, None)
             A._gateway_notify_cbs.pop(session_key, None)
+            A._session_denied_tools.pop(session_key, None)
 
 
 def _register_resolver(session_key: str, result):
@@ -157,7 +168,7 @@ def test_guard_headless_local_approved(monkeypatch):
     assert A.check_execute_code_guard("import os", "local")["approved"] is True
 
 
-def test_guard_cron_deny_blocks(monkeypatch):
+def test_guard_cron_deny_blocks(monkeypatch, cron_context):
     monkeypatch.setenv("HERMES_CRON_SESSION", "1")
     monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
     monkeypatch.setattr(A, "_get_approval_mode", lambda: "manual")
@@ -260,6 +271,8 @@ def test_guard_smart_mode(gw_session, monkeypatch):
     assert res["approved"] is False and res.get("smart_denied") is True
 
     # escalate → falls through to manual gateway approval
+    with A._lock:
+        A._session_denied_tools.pop(gw_session, None)
     monkeypatch.setattr(A, "_smart_approve", lambda c, d: "escalate")
     _register_resolver(gw_session, "once")
     res = A.check_execute_code_guard("import os", "local")
@@ -323,7 +336,9 @@ def test_env_scrub_passthrough_overrides_secret_block():
 # 5. File-tool sensitive-path refusal (security B1)
 # ---------------------------------------------------------------------------
 
-def test_execute_code_entry_blocks_before_spawn_when_guard_denies(monkeypatch, tmp_path):
+def test_execute_code_entry_blocks_before_spawn_when_guard_denies(
+    monkeypatch, tmp_path, cron_context
+):
     """Behavioral wiring test: execute_code() consults the entry guard and, on
     denial, returns the block message WITHOUT spawning the child — proven by a
     marker file the script would create that never appears."""
