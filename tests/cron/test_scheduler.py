@@ -1357,6 +1357,8 @@ class TestRunJobSessionPersistence:
         assert error is not None and expected_err_substring in error
         # Output should be the FAILED template, not the success template.
         assert "(FAILED)" in output
+        assert getattr(error, "contract")["error_message"] in output
+        assert str(error) not in output
         # Ephemeral cron agent must still be closed even on agent-flagged failure.
         mock_agent.close.assert_called_once()
 
@@ -1432,7 +1434,8 @@ class TestRunJobSessionPersistence:
         call_args = mock_mark.call_args
         assert call_args[0][0] == "empty-job"
         assert call_args[0][1] is False  # success should be False
-        assert "empty" in call_args[0][2].lower()  # error should mention empty
+        assert call_args[0][2] == call_args.kwargs["error_contract"]["error_message"]
+        assert call_args.kwargs["error_contract"]["error_code"] == "unknown"
 
     def test_run_job_sets_auto_delivery_env_from_dotenv_home_channel(self, tmp_path, monkeypatch):
         job = {
@@ -2055,12 +2058,11 @@ class TestSilentDelivery:
             tick(verbose=False)
 
         deliver_mock.assert_not_called()
-        mark_mock.assert_called_once_with(
-            "monitor-job",
-            False,
-            "Agent completed but produced empty response (model error, timeout, or misconfiguration)",
-            delivery_error=None,
-        )
+        mark_mock.assert_called_once()
+        call_args = mark_mock.call_args
+        assert call_args.args[:2] == ("monitor-job", False)
+        assert call_args.args[2] == call_args.kwargs["error_contract"]["error_message"]
+        assert call_args.kwargs["delivery_error"] is None
 
 
 class TestBuildJobPromptSilentHint:

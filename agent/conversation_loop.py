@@ -430,6 +430,8 @@ def _content_policy_blocked_result(
         "completed": False,
         "failed": True,
         "error": f"content_policy_blocked: {error_detail}",
+        "failure_reason": FailoverReason.content_policy_blocked.value,
+        "retryable": False,
     }
 
 
@@ -3273,6 +3275,8 @@ def run_conversation(
                         "completed": False,
                         "failed": True,
                         "error": str(api_error),
+                        "failure_reason": classified.reason.value,
+                        "retryable": classified.retryable,
                     }
 
                 if retry_count >= max_retries:
@@ -3386,6 +3390,7 @@ def run_conversation(
                         # different exit code. ``rate_limit`` / ``billing`` here
                         # mean "quota wall, not a task error".
                         "failure_reason": classified.reason.value,
+                        "retryable": classified.retryable,
                     }
 
                 # For rate limits, respect the Retry-After header if present

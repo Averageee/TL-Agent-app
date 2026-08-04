@@ -42,8 +42,26 @@ from hermes_constants import get_hermes_home
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import load_config, _expand_env_vars
 from hermes_time import now as _hermes_now
+from agent.run_error_contract import build_run_error, build_run_error_from_result
 
 logger = logging.getLogger(__name__)
+
+
+class _CronAgentFailure(RuntimeError):
+    """Internal carrier for a failed Agent result and its public contract."""
+
+    def __init__(self, raw_message: str, contract: dict):
+        super().__init__(raw_message)
+        self.contract = contract
+
+
+class _CronErrorText(str):
+    """String-compatible internal error with safe user-facing metadata."""
+
+    def __new__(cls, raw_message: str, contract: dict):
+        value = super().__new__(cls, raw_message)
+        value.contract = contract
+        return value
 
 
 class CronPromptInjectionBlocked(Exception):
@@ -1886,7 +1904,10 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
                 or (result.get("final_response") or "").strip()
                 or "agent reported failure"
             )
-            raise RuntimeError(_err_text)
+            raise _CronAgentFailure(
+                _err_text,
+                build_run_error_from_result(result, run_id=job_id),
+            )
 
         final_response = result.get("final_response", "") or ""
         # Strip leaked placeholder text that upstream may inject on empty completions.
@@ -1917,6 +1938,10 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
     except Exception as e:
         error_msg = f"{type(e).__name__}: {str(e)}"
         logger.exception("Job '%s' failed: %s", job_name, error_msg)
+        error_contract = getattr(e, "contract", None)
+        if not isinstance(error_contract, dict):
+            error_contract = build_run_error(error=e, run_id=job_id)
+        public_error = error_contract["error_message"]
         
         output = f"""# Cron Job: {job_name} (FAILED)
 
@@ -1930,11 +1955,9 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
 
 ## Error
 
-```
-{error_msg}
-```
+{public_error}
 """
-        return False, output, "", error_msg
+        return False, output, "", _CronErrorText(error_msg, error_contract)
 
     finally:
         reset_current_cron_session(_cron_context_token)
@@ -2070,6 +2093,17 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
             """Run one due job end-to-end: execute, save, deliver, mark."""
             try:
                 success, output, final_response, error = run_job(job)
+                error_contract = getattr(error, "contract", None)
+                if not success and not isinstance(error_contract, dict):
+                    error_contract = build_run_error(
+                        error=RuntimeError(str(error or "agent reported failure")),
+                        run_id=job["id"],
+                    )
+                public_error = (
+                    error_contract["error_message"]
+                    if isinstance(error_contract, dict)
+                    else ""
+                )
 
                 output_file = save_job_output(job["id"], output)
                 if verbose:
@@ -2078,7 +2112,7 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
                 # Deliver the final response to the origin/target chat.
                 # If the agent responded with [SILENT], skip delivery (but
                 # output is already saved above).  Failed jobs always deliver.
-                deliver_content = final_response if success else f"⚠️ Cron job '{job.get('name', job['id'])}' failed:\n{error}"
+                deliver_content = final_response if success else f"⚠️ Cron job '{job.get('name', job['id'])}' failed:\n{public_error}"
                 # Treat whitespace-only final responses the same as empty
                 # responses: do not deliver a blank message, and let the
                 # empty-response guard below mark the run as a soft failure.
@@ -2101,13 +2135,30 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
                 if success and not final_response.strip():
                     success = False
                     error = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
+                    error_contract = build_run_error(
+                        error=RuntimeError(error),
+                        run_id=job["id"],
+                    )
+                    public_error = error_contract["error_message"]
 
-                mark_job_run(job["id"], success, error, delivery_error=delivery_error)
+                mark_job_run(
+                    job["id"],
+                    success,
+                    public_error if not success else None,
+                    delivery_error=delivery_error,
+                    error_contract=error_contract if not success else None,
+                )
                 return True
 
             except Exception as e:
                 logger.error("Error processing job %s: %s", job['id'], e)
-                mark_job_run(job["id"], False, str(e))
+                error_contract = build_run_error(error=e, run_id=job["id"])
+                mark_job_run(
+                    job["id"],
+                    False,
+                    error_contract["error_message"],
+                    error_contract=error_contract,
+                )
                 return False
 
         # Partition due jobs: those with a per-job workdir mutate

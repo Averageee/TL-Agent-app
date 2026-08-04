@@ -467,10 +467,24 @@ class TestMarkJobRun:
 
     def test_error_status(self, tmp_cron_dir):
         job = create_job(prompt="Fail", schedule="every 1h")
-        mark_job_run(job["id"], success=False, error="timeout")
+        mark_job_run(
+            job["id"],
+            success=False,
+            error="模型服务响应超时，请稍后重试",
+            error_contract={
+                "error_code": "timeout",
+                "error_message": "模型服务响应超时，请稍后重试",
+                "retryable": True,
+                "action": "retry_later",
+            },
+        )
         updated = get_job(job["id"])
         assert updated["last_status"] == "error"
-        assert updated["last_error"] == "timeout"
+        assert updated["last_error"] == "模型服务响应超时，请稍后重试"
+        assert updated["last_error_code"] == "timeout"
+        assert updated["last_error_message"] == updated["last_error"]
+        assert updated["last_error_retryable"] is True
+        assert updated["last_error_action"] == "retry_later"
 
     def test_delivery_error_tracked_separately(self, tmp_cron_dir):
         """Agent succeeds but delivery fails — both tracked independently."""

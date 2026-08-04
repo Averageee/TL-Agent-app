@@ -66,8 +66,30 @@ from gateway.platforms.base import (
 )
 from gateway.platforms.api_server_approval import RunApprovalMixin
 from gateway.platforms.api_server_share import ConversationShareMixin
+from agent.run_error_contract import build_run_error, build_run_error_from_result
 
 logger = logging.getLogger(__name__)
+
+
+def _public_run_failure_fields(contract: Dict[str, Any]) -> Dict[str, Any]:
+    """Add the backwards-compatible ``error`` alias to a public contract."""
+    return {**contract, "error": contract["error_message"]}
+
+
+def _public_run_error_response(contract: Dict[str, Any], *, status: int) -> "web.Response":
+    """Return an OpenAI-style startup error carrying structured recovery data."""
+    return web.json_response(
+        {
+            "error": {
+                "message": contract["error_message"],
+                "type": "run_error",
+                "code": contract["error_code"],
+                "retryable": contract["retryable"],
+                "action": contract["action"],
+            }
+        },
+        status=status,
+    )
 
 
 def _hermes_version() -> str:
@@ -1179,6 +1201,7 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         toolsets: Optional[List[str]] = None,
         model_override: Optional[Dict[str, Any]] = None,
         disable_skill_management: bool = False,
+        disable_model_fallback: bool = False,
     ) -> Any:
         """
         Create an AIAgent instance using the gateway's runtime config.
@@ -1243,7 +1266,7 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
 
         # Load fallback provider chain so the API server platform has the
         # same fallback behaviour as Telegram/Discord/Slack (fixes #4954).
-        fallback_model = GatewayRunner._load_fallback_model()
+        fallback_model = None if disable_model_fallback else GatewayRunner._load_fallback_model()
         if reasoning_callback is None and tool_progress_callback is not None:
             reasoning_callback = self._reasoning_progress_callback(tool_progress_callback)
 
@@ -2749,6 +2772,74 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
     def _public_web_model(self, item: Dict[str, Any]) -> Dict[str, Any]:
         return {**item, **self._web_model_connection(item)}
 
+    @staticmethod
+    def _web_model_matches_default(
+        item: Dict[str, Any],
+        default_model: str,
+        default_provider: str,
+    ) -> bool:
+        if item.get("id") == "auto" or item.get("type", "chat") != "chat":
+            return False
+        model_name = str(item.get("model") or "").strip()
+        provider = str(item.get("provider") or "").strip()
+        if not model_name or model_name.casefold() != default_model.casefold():
+            return False
+        return not default_provider or provider.casefold() == default_provider.casefold()
+
+    @staticmethod
+    def _configured_default_web_model() -> tuple[str, str]:
+        from hermes_cli.config import read_raw_config
+
+        cfg = read_raw_config() or {}
+        model_cfg = cfg.get("model") or {}
+        if isinstance(model_cfg, dict):
+            return (
+                str(model_cfg.get("default") or model_cfg.get("model") or "").strip(),
+                str(model_cfg.get("provider") or "").strip(),
+            )
+        return str(model_cfg).strip(), ""
+
+    def _admin_web_models(self, models: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        default_model, default_provider = self._configured_default_web_model()
+        return [
+            {
+                **self._public_web_model(model),
+                "is_default": self._web_model_matches_default(
+                    model,
+                    default_model,
+                    default_provider,
+                ),
+            }
+            for model in models
+        ]
+
+    def _is_default_web_model(self, model: Dict[str, Any]) -> bool:
+        default_model, default_provider = self._configured_default_web_model()
+        return self._web_model_matches_default(
+            model,
+            default_model,
+            default_provider,
+        )
+
+    @staticmethod
+    def _write_default_web_model(model: Dict[str, Any]) -> None:
+        from hermes_cli.config import read_raw_config, save_config
+
+        cfg = read_raw_config() or {}
+        model_cfg = cfg.get("model")
+        if not isinstance(model_cfg, dict):
+            model_cfg = {}
+        previous_provider = str(model_cfg.get("provider") or "").strip().casefold()
+        next_provider = str(model.get("provider") or "").strip()
+        model_cfg["provider"] = next_provider
+        model_cfg["default"] = str(model.get("model") or "").strip()
+        if previous_provider != next_provider.casefold():
+            model_cfg.pop("base_url", None)
+            model_cfg.pop("api_key", None)
+        model_cfg.pop("context_length", None)
+        cfg["model"] = model_cfg
+        save_config(cfg)
+
     def _configure_web_model_connection(
         self,
         model_id: str,
@@ -2930,7 +3021,7 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         models = self._read_web_models()
         user_id, _user, session_err = self._require_web_session(request, session_kind="admin")
         is_admin = session_err is None and user_id in self._web_admins()
-        data = [self._public_web_model(m) for m in models] if is_admin else models
+        data = self._admin_web_models(models) if is_admin else models
         return web.json_response({"object": "list", "data": data})
 
     async def _handle_get_web_model(self, request: "web.Request") -> "web.Response":
@@ -2948,7 +3039,48 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
                 _openai_error("model not found", code="model_not_found"),
                 status=404,
             )
-        return web.json_response({"object": "model", "data": self._public_web_model(model)})
+        return web.json_response({"object": "model", "data": self._admin_web_models([model])[0]})
+
+    async def _handle_set_default_web_model(self, request: "web.Request") -> "web.Response":
+        """PUT /api/models/{model_id}/default — set the single Auto target."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        user, admin_err = self._require_admin(request)
+        if admin_err is not None:
+            return admin_err
+        model_id = str(request.match_info.get("model_id") or "").strip()
+        models = self._read_web_models()
+        model = next((item for item in models if item.get("id") == model_id), None)
+        if model is None:
+            return web.json_response(
+                _openai_error("model not found", code="model_not_found"),
+                status=404,
+            )
+        if model_id == "auto" or model.get("type", "chat") != "chat":
+            return web.json_response(
+                _openai_error("只能把具体对话模型设为默认模型", code="invalid_default_model"),
+                status=400,
+            )
+        if model.get("enabled", True) is False:
+            return web.json_response(
+                _openai_error("已停用模型不能设为默认模型", code="model_disabled"),
+                status=409,
+            )
+        try:
+            self._resolve_configured_model_runtime(model)
+            self._write_default_web_model(model)
+        except (RuntimeError, ValueError, OSError) as exc:
+            logger.exception("[api_server] failed to set default web model %s", model_id)
+            return web.json_response(
+                _openai_error(f"默认模型配置写入失败: {exc}", code="default_model_save_failed"),
+                status=500,
+            )
+        logger.info("[api_server] default web model set to %s by %s", model_id, user)
+        return web.json_response({
+            "object": "saved",
+            "data": self._admin_web_models(self._read_web_models()),
+        })
 
     async def _handle_create_web_model(self, request: "web.Request") -> "web.Response":
         """POST /api/models — 管理员新增模型配置。"""
@@ -3009,8 +3141,8 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         logger.info("[api_server] web model %s created by %s", model["id"], user)
         return web.json_response({
             "object": "created",
-            "model": self._public_web_model(model),
-            "data": [self._public_web_model(m) for m in self._read_web_models()],
+            "model": self._admin_web_models([model])[0],
+            "data": self._admin_web_models(self._read_web_models()),
         })
 
     async def _handle_update_web_model(self, request: "web.Request") -> "web.Response":
@@ -3032,6 +3164,30 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
             requested_id = self._safe_model_text(body.get("id") or model_id, 96)
             if requested_id != model_id and any(m["id"] == requested_id for m in models):
                 return web.json_response(_openai_error("model id already exists", code="model_exists"), status=409)
+            existing_is_default = self._is_default_web_model(existing)
+            default_route_changed = (
+                requested_id != model_id
+                or body.get("enabled") is False
+                or ("type" in body and str(body.get("type") or "chat") != "chat")
+                or (
+                    "model" in body
+                    and self._safe_model_text(body.get("model"), 128)
+                    != str(existing.get("model") or "")
+                )
+                or (
+                    "provider" in body
+                    and str(body.get("provider") or "").strip()
+                    != str(existing.get("provider") or "").strip()
+                )
+            )
+            if existing_is_default and default_route_changed:
+                return web.json_response(
+                    _openai_error(
+                        "请先指定新的默认模型，再停用或修改当前默认模型的路由",
+                        code="default_model_protected",
+                    ),
+                    status=409,
+                )
             payload = {**body, "id": requested_id}
             connection_snapshot: Optional[Dict[str, Any]] = None
             if any(key in body for key in ("base_url", "api_key", "api_mode", "context_length")):
@@ -3088,8 +3244,8 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
             logger.info("[api_server] web model %s updated by %s", model_id, user)
             return web.json_response({
                 "object": "saved",
-                "model": self._public_web_model(normalized),
-                "data": [self._public_web_model(m) for m in self._read_web_models()],
+                "model": self._admin_web_models([normalized])[0],
+                "data": self._admin_web_models(self._read_web_models()),
             })
         return web.json_response(_openai_error("model not found", code="model_not_found"), status=404)
 
@@ -3107,10 +3263,15 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         if target is None:
             return web.json_response({
                 "object": "deleted",
-                "data": [self._public_web_model(m) for m in models],
+                "data": self._admin_web_models(models),
             })
         if model_id == "auto":
             return web.json_response(_openai_error("Auto 模型不能删除", code="system_model"), status=403)
+        if self._is_default_web_model(target):
+            return web.json_response(
+                _openai_error("请先指定新的默认模型，再删除当前默认模型", code="default_model_protected"),
+                status=409,
+            )
         models = [m for m in models if m["id"] != model_id]
         if target.get("source") == "system":
             models.append({"id": model_id, "deleted": True})
@@ -3123,7 +3284,7 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         logger.info("[api_server] web model %s deleted by %s", model_id, user)
         return web.json_response({
             "object": "deleted",
-            "data": [self._public_web_model(m) for m in self._read_web_models()],
+            "data": self._admin_web_models(self._read_web_models()),
         })
 
     def _resolve_web_model_runtime(self, requested_model: Any) -> Optional[Dict[str, Any]]:
@@ -9356,11 +9517,8 @@ FETCH FIRST 10001 ROWS ONLY
 
         # 与 /v1/runs 共用并发上限,避免 run-now 把资源占满。
         if len(self._run_streams) >= self._MAX_CONCURRENT_RUNS:
-            return web.json_response(
-                _openai_error(
-                    f"Too many concurrent runs (max {self._MAX_CONCURRENT_RUNS})",
-                    code="rate_limit_exceeded",
-                ),
+            return _public_run_error_response(
+                build_run_error("rate_limit"),
                 status=429,
             )
 
@@ -9407,6 +9565,7 @@ FETCH FIRST 10001 ROWS ONLY
         async def _run_and_close():
             final_response = ""
             failed_error = None
+            failure: Dict[str, Any] = {}
             artifacts: List[Dict[str, Any]] = []
             try:
                 self._set_run_status(run_id, "running")
@@ -9491,7 +9650,10 @@ FETCH FIRST 10001 ROWS ONLY
 
                 result = await asyncio.get_running_loop().run_in_executor(None, _run_sync)
                 if isinstance(result, dict) and result.get("failed"):
-                    failed_error = result.get("error") or "agent run failed"
+                    failure = _public_run_failure_fields(
+                        build_run_error_from_result(result, run_id=run_id)
+                    )
+                    failed_error = failure["error_message"]
                 else:
                     final_response = result.get("final_response", "") if isinstance(result, dict) else ""
 
@@ -9500,9 +9662,9 @@ FETCH FIRST 10001 ROWS ONLY
                         "event": "run.failed",
                         "run_id": run_id,
                         "timestamp": time.time(),
-                        "error": failed_error,
+                        **failure,
                     })
-                    self._set_run_status(run_id, "failed", error=failed_error, last_event="run.failed")
+                    self._set_run_status(run_id, "failed", **failure, last_event="run.failed")
                 else:
                     raw_artifacts = list(
                         self._run_statuses.get(run_id, {}).get("artifacts") or []
@@ -9548,11 +9710,19 @@ FETCH FIRST 10001 ROWS ONLY
                     pass
                 raise
             except Exception as exc:
-                failed_error = str(exc)
                 logger.exception("[api_server] run-now %s failed", run_id)
-                self._set_run_status(run_id, "failed", error=failed_error, last_event="run.failed")
+                failure = _public_run_failure_fields(
+                    build_run_error(error=exc, run_id=run_id)
+                )
+                failed_error = failure["error_message"]
+                self._set_run_status(run_id, "failed", **failure, last_event="run.failed")
                 try:
-                    q.put_nowait({"event": "run.failed", "run_id": run_id, "timestamp": time.time(), "error": failed_error})
+                    q.put_nowait({
+                        "event": "run.failed",
+                        "run_id": run_id,
+                        "timestamp": time.time(),
+                        **failure,
+                    })
                 except Exception:
                     pass
             finally:
@@ -9848,6 +10018,8 @@ FETCH FIRST 10001 ROWS ONLY
         "created_at",
         "updated_at",
         "completed_at",
+        "failed_at",
+        "cancelled_at",
         "session_id",
         "owner",
         "model",
@@ -9855,6 +10027,11 @@ FETCH FIRST 10001 ROWS ONLY
         "llm_output",
         "llm_output_recorded",
         "error",
+        "error_code",
+        "error_message",
+        "retryable",
+        "action",
+        "support_id",
         "artifacts",
         "business_workflow_candidate",
     })
@@ -10431,8 +10608,8 @@ FETCH FIRST 10001 ROWS ONLY
 
         # Enforce concurrency limit
         if len(self._run_streams) >= self._MAX_CONCURRENT_RUNS:
-            return web.json_response(
-                _openai_error(f"Too many concurrent runs (max {self._MAX_CONCURRENT_RUNS})", code="rate_limit_exceeded"),
+            return _public_run_error_response(
+                build_run_error("rate_limit"),
                 status=429,
             )
 
@@ -10838,6 +11015,7 @@ FETCH FIRST 10001 ROWS ONLY
                             toolsets=run_toolsets,
                             model_override=model_runtime_override,
                             disable_skill_management=True,
+                            disable_model_fallback=True,
                         )
                         self._active_run_agents[run_id] = agent
                         r = agent.run_conversation(
@@ -10871,17 +11049,23 @@ FETCH FIRST 10001 ROWS ONLY
                 # 401/400 return failed=True instead of raising, so the except
                 # block below never fires — issue #15561).
                 if isinstance(result, dict) and result.get("failed"):
-                    error_msg = result.get("error") or "agent run failed"
+                    failure = _public_run_failure_fields(
+                        build_run_error_from_result(result, run_id=run_id)
+                    )
+                    failed_at = time.time()
                     q.put_nowait({
                         "event": "run.failed",
                         "run_id": run_id,
-                        "timestamp": time.time(),
-                        "error": error_msg,
+                        "timestamp": failed_at,
+                        "failed_at": failed_at,
+                        "model": effective_model_name,
+                        **failure,
                     })
                     self._set_run_status(
                         run_id,
                         "failed",
-                        error=error_msg,
+                        **failure,
+                        failed_at=failed_at,
                         last_event="run.failed",
                         active_tool=None,
                         pending_approval=None,
@@ -10966,9 +11150,11 @@ FETCH FIRST 10001 ROWS ONLY
                         pending_approval=None,
                     )
             except asyncio.CancelledError:
+                cancelled_at = time.time()
                 self._set_run_status(
                     run_id,
                     "cancelled",
+                    cancelled_at=cancelled_at,
                     last_event="run.cancelled",
                     active_tool=None,
                     pending_approval=None,
@@ -10977,17 +11163,24 @@ FETCH FIRST 10001 ROWS ONLY
                     q.put_nowait({
                         "event": "run.cancelled",
                         "run_id": run_id,
-                        "timestamp": time.time(),
+                        "timestamp": cancelled_at,
+                        "cancelled_at": cancelled_at,
+                        "model": effective_model_name,
                     })
                 except Exception:
                     pass
                 raise
             except Exception as exc:
                 logger.exception("[api_server] run %s failed", run_id)
+                failed_at = time.time()
+                failure = _public_run_failure_fields(
+                    build_run_error(error=exc, run_id=run_id)
+                )
                 self._set_run_status(
                     run_id,
                     "failed",
-                    error=str(exc),
+                    **failure,
+                    failed_at=failed_at,
                     last_event="run.failed",
                     active_tool=None,
                     pending_approval=None,
@@ -10996,8 +11189,10 @@ FETCH FIRST 10001 ROWS ONLY
                     q.put_nowait({
                         "event": "run.failed",
                         "run_id": run_id,
-                        "timestamp": time.time(),
-                        "error": str(exc),
+                        "timestamp": failed_at,
+                        "failed_at": failed_at,
+                        "model": effective_model_name,
+                        **failure,
                     })
                 except Exception:
                     pass
@@ -11303,6 +11498,7 @@ FETCH FIRST 10001 ROWS ONLY
             self._app.router.add_get("/api/dashboard/kb-hit-rates", self._handle_dashboard_kb_hit_rates)
             self._app.router.add_get("/api/dashboard/summary", self._handle_dashboard_summary)
             self._app.router.add_get("/api/models", self._handle_list_web_models)
+            self._app.router.add_put("/api/models/{model_id}/default", self._handle_set_default_web_model)
             self._app.router.add_get("/api/models/{model_id}", self._handle_get_web_model)
             self._app.router.add_post("/api/models", self._handle_create_web_model)
             self._app.router.add_put("/api/models/{model_id}", self._handle_update_web_model)

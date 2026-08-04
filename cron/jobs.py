@@ -667,6 +667,10 @@ def create_job(
         "last_run_at": None,
         "last_status": None,
         "last_error": None,
+        "last_error_code": None,
+        "last_error_message": None,
+        "last_error_retryable": None,
+        "last_error_action": None,
         "last_delivery_error": None,
         # Delivery configuration
         "deliver": deliver,
@@ -872,7 +876,8 @@ def remove_job(job_id: str) -> bool:
 
 
 def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
-                 delivery_error: Optional[str] = None):
+                 delivery_error: Optional[str] = None,
+                 error_contract: Optional[Dict[str, Any]] = None):
     """
     Mark a job as having been run.
     
@@ -890,6 +895,11 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
                 job["last_run_at"] = now
                 job["last_status"] = "ok" if success else "error"
                 job["last_error"] = error if not success else None
+                contract = error_contract if not success and isinstance(error_contract, dict) else {}
+                job["last_error_code"] = contract.get("error_code") if contract else None
+                job["last_error_message"] = contract.get("error_message") if contract else None
+                job["last_error_retryable"] = contract.get("retryable") if contract else None
+                job["last_error_action"] = contract.get("action") if contract else None
                 # Track delivery failures separately — cleared on successful delivery
                 job["last_delivery_error"] = delivery_error
                 

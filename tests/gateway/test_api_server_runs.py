@@ -295,6 +295,60 @@ class TestRunStatus:
                 assert status["last_event"] == "run.completed"
                 assert status["model"]
                 assert status["completed_at"] >= status["created_at"]
+                assert mock_create.call_args.kwargs["disable_model_fallback"] is True
+
+    @pytest.mark.asyncio
+    async def test_failed_run_records_model_and_failure_time(self, adapter):
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent = MagicMock()
+                mock_agent.run_conversation.return_value = {
+                    "failed": True,
+                    "error": "provider rejected request",
+                    "failure_reason": "billing",
+                }
+                mock_agent.session_prompt_tokens = 0
+                mock_agent.session_completion_tokens = 0
+                mock_agent.session_total_tokens = 0
+                mock_create.return_value = mock_agent
+
+                response = await cli.post("/v1/runs", json={"input": "hello"})
+                data = await response.json()
+                for _ in range(20):
+                    status = await (await cli.get(f"/v1/runs/{data['run_id']}")).json()
+                    if status["status"] == "failed":
+                        break
+                    await asyncio.sleep(0.05)
+
+        assert status["status"] == "failed"
+        assert status["model"]
+        assert status["failed_at"] >= status["created_at"]
+        assert status["error"] == status["error_message"]
+        assert status["error_code"] == "billing"
+        assert status["retryable"] is False
+        assert status["action"] == "switch_model_or_contact_admin"
+        assert status["support_id"] == data["run_id"]
+        assert "provider rejected request" not in status["error"]
+
+    @pytest.mark.asyncio
+    async def test_concurrency_limit_returns_structured_retryable_error(self, adapter):
+        app = _create_runs_app(adapter)
+        for index in range(adapter._MAX_CONCURRENT_RUNS):
+            adapter._run_streams[f"run_busy_{index}"] = asyncio.Queue()
+
+        async with TestClient(TestServer(app)) as cli:
+            response = await cli.post("/v1/runs", json={"input": "hello"})
+            body = await response.json()
+
+        assert response.status == 429
+        assert body["error"] == {
+            "message": "模型服务繁忙，请稍后重试",
+            "type": "run_error",
+            "code": "rate_limit",
+            "retryable": True,
+            "action": "retry_later",
+        }
 
     @pytest.mark.asyncio
     async def test_status_reflects_explicit_session_id(self, adapter):
