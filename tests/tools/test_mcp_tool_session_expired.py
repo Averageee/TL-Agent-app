@@ -61,6 +61,7 @@ def test_is_session_expired_detects_stale_pipe_and_closed_transport_variants():
     assert _is_session_expired_error(RuntimeError("transport is closed")) is True
     assert _is_session_expired_error(RuntimeError("Broken pipe while writing request")) is True
     assert _is_session_expired_error(RuntimeError("End of file from MCP server")) is True
+    assert _is_session_expired_error(RuntimeError("query execution failed: EOF")) is True
 
 
 def test_is_session_expired_is_case_insensitive():
@@ -116,23 +117,30 @@ def _install_stub_server(name: str = "wpcom"):
     # a threading-safe substitute.
     reconnect_flag = threading.Event()
 
-    class _EventAdapter:
-        def set(self):
-            reconnect_flag.set()
-
-    server._reconnect_event = _EventAdapter()
-
-    # Immediately "ready" — simulates a fast reconnect (_ready.is_set()
-    # is polled by _handle_session_expired_and_retry until the timeout).
     ready_flag = threading.Event()
     ready_flag.set()
     server._ready = MagicMock()
     server._ready.is_set = ready_flag.is_set
+    server._ready.clear = ready_flag.clear
 
     # session attr must be truthy for the handler's initial check
     # (``if not server or not server.session``) and for the post-
     # reconnect readiness probe (``srv.session is not None``).
     server.session = MagicMock()
+
+    class _EventAdapter:
+        def set(self):
+            reconnect_flag.set()
+            previous_session = server.session
+            replacement_session = MagicMock()
+            for method_name in (
+                "call_tool", "list_resources", "read_resource", "list_prompts", "get_prompt",
+            ):
+                setattr(replacement_session, method_name, getattr(previous_session, method_name))
+            server.session = replacement_session
+            ready_flag.set()
+
+    server._reconnect_event = _EventAdapter()
     return server, reconnect_flag
 
 
@@ -223,6 +231,44 @@ def test_call_tool_handler_non_session_expired_error_falls_through(
     finally:
         mcp_tool._servers.pop("srv", None)
         mcp_tool._server_error_counts.pop("srv", None)
+
+
+def test_call_tool_handler_reconnects_when_tool_returns_database_eof(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    from tools import mcp_tool
+    from tools.mcp_tool import _make_tool_handler
+
+    server, reconnect_flag = _install_stub_server("db-profile-oracle")
+    mcp_tool._servers["db-profile-oracle"] = server
+    mcp_tool._server_error_counts.pop("db-profile-oracle", None)
+    call_count = {"n": 0}
+
+    async def _call_sequence(*args, **kwargs):
+        call_count["n"] += 1
+        result = MagicMock()
+        result.structuredContent = None
+        if call_count["n"] == 1:
+            result.isError = True
+            result.content = [MagicMock(text="query execution failed: EOF")]
+        else:
+            result.isError = False
+            result.content = [MagicMock(text="Results:\n\nOK\n---\n1")]
+        return result
+
+    server.session.call_tool = _call_sequence
+
+    try:
+        handler = _make_tool_handler("db-profile-oracle", "query", 10.0)
+        parsed = json.loads(handler({"database": "oracle", "query": "SELECT 1 FROM dual"}))
+        assert parsed.get("result") == "Results:\n\nOK\n---\n1"
+        assert reconnect_flag.is_set()
+        assert call_count["n"] == 2
+    finally:
+        mcp_tool._servers.pop("db-profile-oracle", None)
+        mcp_tool._server_error_counts.pop("db-profile-oracle", None)
 
 
 def test_session_expired_handler_returns_none_without_loop(monkeypatch):

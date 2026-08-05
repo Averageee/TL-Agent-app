@@ -2334,6 +2334,7 @@ _SESSION_EXPIRED_MARKERS: tuple = (
     "connection closed",
     "broken pipe",
     "end of file",
+    "query execution failed: eof",
 )
 
 
@@ -2412,11 +2413,16 @@ def _handle_session_expired_and_retry(
 
     # Trigger the same reconnect mechanism the OAuth recovery path
     # uses, then wait briefly for the new session to come back ready.
+    previous_session = srv.session
     loop.call_soon_threadsafe(srv._reconnect_event.set)
     deadline = time.monotonic() + 15
     ready = False
     while time.monotonic() < deadline:
-        if srv.session is not None and srv._ready.is_set():
+        if (
+            srv.session is not None
+            and srv.session is not previous_session
+            and srv._ready.is_set()
+        ):
             ready = True
             break
         time.sleep(0.25)
@@ -2756,8 +2762,15 @@ async def _connect_server(name: str, config: dict) -> MCPServerTask:
         Exception: on connection or initialization failure.
     """
     server = MCPServerTask(name)
-    await server.start(config)
-    return server
+    try:
+        await server.start(config)
+        return server
+    except BaseException:
+        # ``_discover_and_register_server`` applies an outer timeout.  If that
+        # timeout cancels ``start()``, the independently-created lifecycle task
+        # would otherwise keep retrying in the background with no owner.
+        await server.shutdown()
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -2865,6 +2878,14 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             try:
                 parsed = json.loads(result)
                 if "error" in parsed:
+                    recovered = _handle_session_expired_and_retry(
+                        server_name,
+                        RuntimeError(str(parsed["error"])),
+                        _call_once,
+                        f"tools/call {tool_name}",
+                    )
+                    if recovered is not None:
+                        return recovered
                     _bump_server_error(server_name)
                 else:
                     _reset_server_error(server_name)  # success — reset
@@ -3770,6 +3791,65 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
         logger.info(summary)
 
     return _existing_tool_names()
+
+
+def connect_mcp_server(
+    name: str,
+    config: dict,
+    *,
+    connect_timeout: float = 10.0,
+) -> List[str]:
+    """Connect and register one MCP server, raising on target failure.
+
+    ``register_mcp_servers`` intentionally tolerates per-server failures so a
+    bad optional server cannot prevent the rest of Hermes from starting.  Web
+    management needs the opposite contract: it must know whether the target
+    connected before persisting a new configuration entry.
+    """
+    if not _MCP_AVAILABLE:
+        raise RuntimeError("MCP SDK is not available")
+    if not isinstance(config, dict):
+        raise ValueError("MCP server config must be an object")
+
+    timeout = max(1.0, float(connect_timeout))
+    bounded_config = dict(config)
+    bounded_config["connect_timeout"] = timeout
+
+    with _lock:
+        if name in _servers or name in _server_connecting:
+            raise ValueError(f"MCP server '{name}' is already connected or connecting")
+
+    register_mcp_servers({name: bounded_config})
+
+    with _lock:
+        server = _servers.get(name)
+        error = _server_connect_errors.get(name)
+    if server is None or server.session is None:
+        detail = error or "connection did not become ready"
+        if "cancellederror" in detail.lower():
+            detail = f"connection timed out after {timeout:g} seconds"
+        raise RuntimeError(f"MCP server '{name}' connection failed: {detail}")
+    return list(getattr(server, "_registered_tool_names", []))
+
+
+def disconnect_mcp_server(name: str) -> bool:
+    """Disconnect and deregister one MCP server without reloading others."""
+    with _lock:
+        server = _servers.pop(name, None)
+        _server_connecting.discard(name)
+        _server_connect_errors.pop(name, None)
+        _server_error_counts.pop(name, None)
+        _server_breaker_opened_at.pop(name, None)
+        _parallel_safe_servers.discard(sanitize_mcp_name_component(name))
+    if server is None:
+        return False
+
+    async def _shutdown_one() -> None:
+        await server.shutdown()
+
+    _run_on_mcp_loop(_shutdown_one, timeout=15)
+    _stop_mcp_loop_if_idle()
+    return True
 
 
 def discover_mcp_tools() -> List[str]:

@@ -3491,6 +3491,44 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         from hermes_cli.auth import clear_provider_auth
         clear_provider_auth(self._db_profile_provider_ref(profile_id))
 
+    @staticmethod
+    def _apply_oracle_db_mcp_options(
+        connection: Dict[str, Any], profile: Dict[str, Any],
+    ) -> None:
+        # FreePeak v1.10.0 documents top-level Oracle fields, but its decoder
+        # only copies service_name and sid from the options map.
+        options = {
+            key: str(profile.get(key) or "")
+            for key in ("service_name", "sid")
+            if str(profile.get(key) or "")
+        }
+        connection["options"] = options
+
+    @staticmethod
+    def _oracle_db_schema_query() -> str:
+        # Oracle treats '' as an untyped NULL; go-ora v3 cannot decode that
+        # projection reliably, so placeholder columns must declare a type.
+        return """
+SELECT
+  SYS_CONTEXT('USERENV', 'DB_NAME') AS "database_name",
+  OWNER AS "schema_name",
+  TABLE_NAME AS "table_name",
+  COLUMN_NAME AS "column_name",
+  DATA_TYPE AS "column_type",
+  NULLABLE AS "is_nullable",
+  CAST(NULL AS VARCHAR2(1)) AS "column_default",
+  CAST(NULL AS VARCHAR2(1)) AS "column_comment",
+  COLUMN_ID AS "ordinal_position"
+FROM ALL_TAB_COLUMNS
+WHERE OWNER NOT IN ('SYS', 'SYSTEM', 'XDB', 'MDSYS', 'CTXSYS', 'ORDSYS', 'DBSNMP')
+ORDER BY OWNER, TABLE_NAME, COLUMN_ID
+FETCH FIRST 10001 ROWS ONLY
+""".strip()
+
+    @staticmethod
+    def _normalize_oracle_schema_placeholder(value: str) -> str:
+        return "" if value == "NULL" else value
+
     def _sync_db_profile_mcp(self, profile: Dict[str, Any]) -> str:
         """物化服务器连接对应的固定二进制 stdio MCP；密码仅从凭据池读取。"""
         from hermes_cli.config import read_raw_config, save_config
@@ -3537,10 +3575,7 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
             if db_type == "timescaledb":
                 connection["features"] = {"extensions": ["timescaledb"]}
         elif db_type == "oracle":
-            if profile.get("service_name"):
-                connection["service_name"] = profile["service_name"]
-            if profile.get("sid"):
-                connection["sid"] = profile["sid"]
+            self._apply_oracle_db_mcp_options(connection, profile)
         payload = {"connections": [connection]}
         tmp = runtime_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -3903,22 +3938,7 @@ LIMIT 10001
 """.strip()
 
                 elif db_type == "oracle":
-                    schema_query = """
-SELECT
-  SYS_CONTEXT('USERENV', 'DB_NAME') AS "database_name",
-  OWNER AS "schema_name",
-  TABLE_NAME AS "table_name",
-  COLUMN_NAME AS "column_name",
-  DATA_TYPE AS "column_type",
-  NULLABLE AS "is_nullable",
-  '' AS "column_default",
-  '' AS "column_comment",
-  COLUMN_ID AS "ordinal_position"
-FROM ALL_TAB_COLUMNS
-WHERE OWNER NOT IN ('SYS', 'SYSTEM', 'XDB', 'MDSYS', 'CTXSYS', 'ORDSYS', 'DBSNMP')
-ORDER BY OWNER, TABLE_NAME, COLUMN_ID
-FETCH FIRST 10001 ROWS ONLY
-""".strip()
+                    schema_query = self._oracle_db_schema_query()
 
                 elif db_type == "sqlite":
                     tables_text = await call_query(
@@ -3961,6 +3981,14 @@ FETCH FIRST 10001 ROWS ONLY
                     if [header.lower() for header in headers] != expected_headers:
                         raise ValueError("数据库 MCP 返回的结构查询字段不匹配")
                     rows = [dict(zip(expected_headers, values)) for values in values_rows]
+                    if db_type == "oracle":
+                        for row in rows:
+                            row["column_default"] = self._normalize_oracle_schema_placeholder(
+                                row["column_default"]
+                            )
+                            row["column_comment"] = self._normalize_oracle_schema_placeholder(
+                                row["column_comment"]
+                            )
 
                 truncated = len(rows) > 10000
                 tables = []
@@ -4774,23 +4802,45 @@ FETCH FIRST 10001 ROWS ONLY
         for name, cfg in servers.items():
             if not isinstance(cfg, dict):
                 continue
-            tool_policy = cfg.get("tools") if isinstance(cfg.get("tools"), dict) else {}
-            included_tools = tool_policy.get("include") if isinstance(tool_policy, dict) else []
-            if isinstance(included_tools, str):
-                included_tools = [included_tools]
-            if not isinstance(included_tools, list):
-                included_tools = []
-            data.append({
-                "name": name,
-                "url": cfg.get("url") or "",
-                "transport": "url" if cfg.get("url") else ("stdio" if cfg.get("command") else "?"),
-                "enabled": cfg.get("enabled", True) is not False,
-                # Do not expose command/args or credentials to the browser.
-                # A safe allowlist summary is enough for the management card.
-                "tools": [str(tool) for tool in included_tools],
-                "toolCount": len(included_tools),
-            })
+            data.append(self._public_mcp_server(name, cfg))
         return web.json_response({"object": "list", "data": data})
+
+    @staticmethod
+    def _public_mcp_server(name: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        """Return browser-safe MCP metadata, including its management owner."""
+        tool_policy = cfg.get("tools") if isinstance(cfg.get("tools"), dict) else {}
+        included_tools = tool_policy.get("include") if isinstance(tool_policy, dict) else []
+        if isinstance(included_tools, str):
+            included_tools = [included_tools]
+        if not isinstance(included_tools, list):
+            included_tools = []
+
+        args = [str(value) for value in cfg.get("args", [])] if isinstance(cfg.get("args"), list) else []
+        is_database_profile = (
+            str(name).startswith("db-profile-")
+            and not cfg.get("url")
+            and "/opt/db-mcp-server/server" in args
+        )
+        transport = "url" if cfg.get("url") else ("stdio" if cfg.get("command") else "?")
+        managed_by = "database_profile" if is_database_profile else ("web_url" if transport == "url" else "operations")
+        result = {
+            "name": name,
+            "url": cfg.get("url") or "",
+            "transport": transport,
+            "enabled": cfg.get("enabled", True) is not False,
+            "managed_by": managed_by,
+            "deletable": managed_by == "web_url",
+            # Do not expose command/args or credentials to the browser.
+            "tools": [str(tool) for tool in included_tools],
+            "toolCount": len(included_tools),
+        }
+        if is_database_profile:
+            result["profile_id"] = str(name)[len("db-profile-"):]
+            result["implementation"] = "database-mcp"
+            result["supported_database_types"] = [
+                "mysql", "postgresql", "timescaledb", "oracle", "sqlite",
+            ]
+        return result
 
     @staticmethod
     def _configured_database_profiles() -> List[Dict[str, Any]]:
@@ -4839,7 +4889,7 @@ FETCH FIRST 10001 ROWS ONLY
         return web.json_response({"object": "list", "data": self._configured_database_profiles()})
 
     async def _handle_add_mcp_server(self, request: "web.Request") -> "web.Response":
-        """POST /api/mcp-servers — 新增 url 型 MCP(仅管理员)。写 config + 热重载连接。"""
+        """POST /api/mcp-servers — 验证并新增一个 url 型 MCP(仅管理员)。"""
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
@@ -4854,44 +4904,72 @@ FETCH FIRST 10001 ROWS ONLY
         raw_headers = body.get("headers")
         if not re.match(r"^[A-Za-z0-9_-]{1,48}$", name):
             return web.json_response(_openai_error("name 仅限 [A-Za-z0-9_-]、≤48", code="invalid_name"), status=400)
-        if not (url.startswith("http://") or url.startswith("https://")):
+        try:
+            from tools.mcp_tool import InvalidMcpUrlError, _validate_remote_mcp_url
+            url = _validate_remote_mcp_url(name, url)
+        except InvalidMcpUrlError:
             return web.json_response(
                 _openai_error("仅支持 http(s) URL 型 MCP；本地命令型不经网页(运维改 config)", code="invalid_url"),
                 status=400)
+
+        entry = {"url": url, "enabled": True, "connect_timeout": 10}
+        if isinstance(raw_headers, dict) and raw_headers:
+            entry["headers"] = {str(k): str(v) for k, v in raw_headers.items()}
+
+        # Check the persisted namespace before opening a connection.  The
+        # config is read again immediately before save so another writer's
+        # unrelated changes are not overwritten while this request probes.
+        try:
+            from hermes_cli.config import read_raw_config
+            cfg = read_raw_config() or {}
+            servers = cfg.get("mcp_servers") or {}
+            if name in servers:
+                return web.json_response(_openai_error(f"已存在同名 MCP: {name}", code="exists"), status=409)
+        except Exception as exc:
+            logger.exception("[api_server] add MCP %s read config failed", name)
+            return web.json_response(_openai_error(f"读取配置失败: {exc}"), status=500)
+
+        loop = asyncio.get_running_loop()
+        try:
+            from tools.mcp_tool import connect_mcp_server
+            target_tools = await loop.run_in_executor(None, connect_mcp_server, name, entry)
+        except Exception as exc:
+            logger.warning("[api_server] MCP '%s' connection rejected: %s", name, exc)
+            return web.json_response(
+                _openai_error(
+                    f"MCP 连接失败，配置未保存：{exc}",
+                    code="mcp_connect_failed",
+                ),
+                status=502,
+            )
+
         try:
             from hermes_cli.config import read_raw_config, save_config
             cfg = read_raw_config() or {}
             servers = cfg.get("mcp_servers") or {}
             if name in servers:
+                from tools.mcp_tool import disconnect_mcp_server
+                await loop.run_in_executor(None, disconnect_mcp_server, name)
                 return web.json_response(_openai_error(f"已存在同名 MCP: {name}", code="exists"), status=409)
-            entry = {"url": url, "enabled": True}
-            if isinstance(raw_headers, dict) and raw_headers:
-                entry["headers"] = {str(k): str(v) for k, v in raw_headers.items()}
+            servers = dict(servers)
             servers[name] = entry
             cfg["mcp_servers"] = servers
             save_config(cfg)
         except Exception as exc:
+            try:
+                from tools.mcp_tool import disconnect_mcp_server
+                await loop.run_in_executor(None, disconnect_mcp_server, name)
+            except Exception:
+                logger.exception("[api_server] rollback MCP %s after config failure failed", name)
             logger.exception("[api_server] add MCP %s write config failed", name)
             return web.json_response(_openai_error(f"写配置失败: {exc}"), status=500)
 
-        # 热重载:discover_mcp_tools 幂等、只连新增的。放 executor 避免阻塞事件循环。
-        loop = asyncio.get_running_loop()
-
-        def _reload():
-            try:
-                from tools.mcp_tool import discover_mcp_tools
-                return discover_mcp_tools()
-            except Exception:
-                logger.exception("[api_server] discover_mcp_tools failed after add %s", name)
-                return None
-
-        tools = await loop.run_in_executor(None, _reload)
-        logger.info("[api_server] MCP '%s' added by %s; total mcp tools=%s", name, user, len(tools) if tools else 0)
+        logger.info("[api_server] MCP '%s' added by %s; target tools=%s", name, user, len(target_tools))
         return web.json_response({
             "object": "saved",
             "name": name,
-            "connected": tools is not None,
-            "tools_total": len(tools) if tools else 0,
+            "connected": True,
+            "tools_total": len(target_tools),
         })
 
     async def _handle_delete_mcp_server(self, request: "web.Request") -> "web.Response":
@@ -4911,21 +4989,30 @@ FETCH FIRST 10001 ROWS ONLY
             servers = cfg.get("mcp_servers") or {}
             if name not in servers:
                 return web.json_response(_openai_error("not found", code="not_found"), status=404)
+            target = servers.get(name)
+            if not isinstance(target, dict) or not self._public_mcp_server(name, target)["deletable"]:
+                return web.json_response(
+                    _openai_error(
+                        "该 MCP 由系统配置管理；数据库 MCP 请在数据库管理中操作",
+                        code="managed_mcp_server",
+                    ),
+                    status=409,
+                )
             servers.pop(name, None)
             cfg["mcp_servers"] = servers
             save_config(cfg)
         except Exception as exc:
             return web.json_response(_openai_error(f"删除失败: {exc}"), status=500)
         try:
-            from tools.mcp_tool import shutdown_mcp_servers
-            await asyncio.get_running_loop().run_in_executor(None, shutdown_mcp_servers)
+            from tools.mcp_tool import disconnect_mcp_server
+            await asyncio.get_running_loop().run_in_executor(None, disconnect_mcp_server, name)
         except Exception:
-            logger.debug("[api_server] shutdown_mcp_servers after delete %s failed", name, exc_info=True)
+            logger.warning("[api_server] disconnect MCP %s after delete failed", name, exc_info=True)
         logger.info("[api_server] MCP '%s' deleted by %s", name, user)
         return web.json_response({"object": "deleted", "name": name})
 
     async def _handle_list_plugins(self, request: "web.Request") -> "web.Response":
-        """GET /api/plugins — 列出已发现的插件清单,供后台插件管理展示。"""
+        """GET /api/plugins — 列出 HERMES_HOME/plugins 下的自定义插件。"""
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
@@ -4933,7 +5020,11 @@ FETCH FIRST 10001 ROWS ONLY
             from hermes_cli.plugins import discover_plugins, get_plugin_manager
 
             discover_plugins()
-            data = get_plugin_manager().list_plugins()
+            data = [
+                plugin
+                for plugin in get_plugin_manager().list_plugins()
+                if plugin.get("source") == "user"
+            ]
         except Exception:
             logger.exception("[api_server] list plugins failed")
             return web.json_response(_openai_error("插件列表读取失败", code="plugins_list_failed"), status=500)
