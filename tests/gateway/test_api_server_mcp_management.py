@@ -129,6 +129,7 @@ async def test_delete_mcp_with_bindings_is_rejected_and_lists_references():
     payload = json.loads(response.text)
     assert response.status == 409
     assert payload["error"]["code"] == "mcp_in_use"
+    assert payload["error"]["message"] == "该 MCP 仍被角色或技能引用，请先解绑"
     assert payload["error"]["references"] == [{"type": "expert", "name": "铁路专家"}]
     save_config.assert_not_called()
     disconnect.assert_not_called()

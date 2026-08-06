@@ -84,6 +84,7 @@ def _make_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_patch("/api/feedback/{feedback_id}", adapter._handle_update_web_feedback)
     app.router.add_get("/api/skills", adapter._handle_list_web_skills)
     app.router.add_get("/api/dashboard/model-usage-share", adapter._handle_dashboard_model_usage_share)
+    app.router.add_get("/api/dashboard/kb-hit-rates", adapter._handle_dashboard_kb_hit_rates)
     app.router.add_post("/api/skills", adapter._handle_create_web_skill)
     app.router.add_get("/api/skills/{name}/versions", adapter._handle_list_web_skill_versions)
     app.router.add_post("/api/skills/{name}/rollback", adapter._handle_rollback_web_skill)
@@ -183,7 +184,7 @@ def test_tl_agent_identity_prompt_includes_answer_format_rules():
 
 
 @pytest.mark.asyncio
-async def test_dashboard_model_usage_merges_case_variants_with_configured_model_name(adapter):
+async def test_dashboard_model_usage_merges_configured_aliases_and_case_variants(adapter):
     now = time.time()
     records = [
         {"created_at": now, "model": "deepseek-v4-pro"},
@@ -191,10 +192,13 @@ async def test_dashboard_model_usage_merges_case_variants_with_configured_model_
         {"created_at": now, "model": "DEEPSEEK-V4-PRO"},
         {"created_at": now, "model": "Kimi-K2.6"},
         {"created_at": now, "model": "kimi-k2.6"},
+        {"created_at": now, "model": "Qwen2.5"},
+        {"created_at": now, "model": "Qwen/Qwen2.5-14B-Instruct"},
     ]
     configured = [
         {"id": "deepseek-v4-pro", "name": "deepseek-v4-pro", "model": "Deepseek-V4-Pro"},
         {"id": "kimi-k2.6", "name": "Kimi-K2.6", "model": "kimi-k2.6"},
+        {"id": "Qwen2.5", "name": "Qwen2.5", "model": "Qwen/Qwen2.5-14B-Instruct"},
     ]
 
     with patch.object(adapter, "_read_dashboard_run_metrics", return_value=records), \
@@ -207,11 +211,70 @@ async def test_dashboard_model_usage_merges_case_variants_with_configured_model_
             assert response.status == 200
             data = (await response.json())["data"]
 
-    assert data["total"] == 5
+    assert data["total"] == 7
     assert [(item["label"], item["count"]) for item in data["items"]] == [
         ("Deepseek-V4-Pro", 3),
         ("kimi-k2.6", 2),
+        ("Qwen/Qwen2.5-14B-Instruct", 2),
     ]
+
+
+@pytest.mark.asyncio
+async def test_dashboard_kb_hit_rates_only_include_enabled_catalog_entries(adapter, tmp_path):
+    now = time.time()
+    records = [
+        {
+            "created_at": now,
+            "knowledge_bases": ["Current KB"],
+            "kb_search_attempts": 1,
+            "kb_search_hits": 1,
+        },
+        {
+            "created_at": now,
+            "knowledge_bases": ["current kb"],
+            "kb_search_attempts": 1,
+            "kb_search_hits": 0,
+        },
+        {
+            "created_at": now,
+            "knowledge_bases": ["deleted-kb"],
+            "kb_search_attempts": 1,
+            "kb_search_hits": 1,
+        },
+        {
+            "created_at": now,
+            "knowledge_bases": ["Disabled KB"],
+            "kb_search_attempts": 1,
+            "kb_search_hits": 1,
+        },
+    ]
+    catalog_path = tmp_path / "web_catalog.json"
+    catalog_path.write_text(
+        json.dumps({
+            "knowledgeBases": [
+                {"name": "Current KB", "enabled": True},
+                {"name": "Disabled KB", "enabled": False},
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    with patch.object(adapter, "_read_dashboard_run_metrics", return_value=records), \
+            patch.object(adapter, "_web_catalog_path", return_value=catalog_path):
+        async with TestClient(TestServer(_make_app(adapter))) as client:
+            response = await client.get(
+                "/api/dashboard/kb-hit-rates",
+                headers=_headers(adapter, "admin"),
+            )
+            assert response.status == 200
+            data = (await response.json())["data"]
+
+    assert data["items"] == [{
+        "label": "Current KB",
+        "attempts": 2,
+        "hits": 1,
+        "value": 50.0,
+    }]
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,6 @@
 """Tests for cron/jobs.py — schedule parsing, job CRUD, and due-job detection."""
 
+import json
 import threading
 import pytest
 from datetime import datetime, timedelta, timezone
@@ -21,6 +22,7 @@ from cron.jobs import (
     advance_next_run,
     get_due_jobs,
     save_job_output,
+    save_job_output_metadata,
 )
 
 
@@ -1005,3 +1007,33 @@ class TestSaveJobOutput:
         with pytest.raises(ValueError, match="output path"):
             save_job_output(str(tmp_cron_dir / "outside"), "# Results")
         assert not (tmp_cron_dir / "outside").exists()
+
+    def test_saves_structured_metadata_beside_output(self, tmp_cron_dir):
+        output_file = save_job_output("test123", "# Results\nEverything ok.")
+
+        metadata_file = save_job_output_metadata(
+            output_file,
+            {
+                "status": "completed",
+                "prompt": "create a report",
+                "result": "Everything ok.",
+                "artifacts": [{"id": "artifact-1"}],
+            },
+        )
+
+        assert metadata_file == output_file.with_suffix(".run.json")
+        payload = json.loads(metadata_file.read_text(encoding="utf-8"))
+        assert payload == {
+            "schema_version": 1,
+            "status": "completed",
+            "prompt": "create a report",
+            "result": "Everything ok.",
+            "artifacts": [{"id": "artifact-1"}],
+        }
+
+    def test_metadata_rejects_non_output_path(self, tmp_cron_dir):
+        outside = tmp_cron_dir / "outside.md"
+        outside.write_text("not a cron output", encoding="utf-8")
+
+        with pytest.raises(ValueError, match="escapes"):
+            save_job_output_metadata(outside, {"status": "completed"})

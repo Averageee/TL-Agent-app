@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from dataclasses import dataclass, field
 
 # fcntl is Unix-only; on Windows use msvcrt for file locking
 try:
@@ -31,7 +32,7 @@ except ImportError:
     except ImportError:
         msvcrt = None
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 # Add parent directory to path for imports BEFORE repo-level imports.
 # Without this, standalone invocations (e.g. after `hermes update` reloads
@@ -62,6 +63,23 @@ class _CronErrorText(str):
         value = super().__new__(cls, raw_message)
         value.contract = contract
         return value
+
+
+@dataclass
+class CronRunResult:
+    """Tuple-compatible cron result with structured source artifacts."""
+
+    success: bool
+    output: str
+    final_response: str
+    error: Optional[Any]
+    artifacts: List[Dict[str, Any]] = field(default_factory=list)
+
+    def __iter__(self) -> Iterator[Any]:
+        yield self.success
+        yield self.output
+        yield self.final_response
+        yield self.error
 
 
 class CronPromptInjectionBlocked(Exception):
@@ -167,7 +185,13 @@ _LEGACY_HOME_TARGET_ENV_VARS = {
     "QQBOT_HOME_CHANNEL": "QQ_HOME_CHANNEL",
 }
 
-from cron.jobs import get_due_jobs, mark_job_run, save_job_output, advance_next_run
+from cron.jobs import (
+    advance_next_run,
+    get_due_jobs,
+    mark_job_run,
+    save_job_output,
+    save_job_output_metadata,
+)
 
 # Sentinel: when a cron agent has nothing new to report, it can start its
 # response with this marker to suppress delivery.  Output is still saved
@@ -1321,15 +1345,16 @@ def _scan_assembled_cron_prompt(
     return assembled
 
 
-def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
+def run_job(job: dict) -> CronRunResult:
     """
     Execute a single cron job.
     
     Returns:
-        Tuple of (success, full_output_doc, final_response, error_message)
+        A tuple-compatible result carrying the source artifacts from this run.
     """
     job_id = job["id"]
     job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
+    captured_artifacts: List[Dict[str, Any]] = []
 
     # ---------------------------------------------------------------
     # no_agent short-circuit — the script IS the job, no LLM involvement.
@@ -1354,7 +1379,7 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         if not script_path:
             err = "no_agent=True but no script is set for this job"
             logger.error("Job '%s': %s", job_id, err)
-            return False, "", "", err
+            return CronRunResult(False, "", "", err)
 
         # Apply workdir if configured — lets scripts use predictable relative
         # paths. For no_agent jobs this is just the subprocess cwd (not an
@@ -1396,7 +1421,7 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
                 f"**Status:** script failed\n\n"
                 f"{output}\n"
             )
-            return False, doc, alert, output
+            return CronRunResult(False, doc, alert, output)
 
         # Honour the wakeAgent gate as a silent signal — `wakeAgent: false`
         # means "nothing to report this tick", same as empty stdout.
@@ -1411,7 +1436,7 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
                 f"**Mode:** no_agent (script)\n"
                 f"**Status:** silent (wakeAgent=false)\n"
             )
-            return True, silent_doc, SILENT_MARKER, None
+            return CronRunResult(True, silent_doc, SILENT_MARKER, None)
 
         if not output.strip():
             logger.info("Job '%s' (no_agent): empty stdout — silent run", job_id)
@@ -1422,7 +1447,7 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
                 f"**Mode:** no_agent (script)\n"
                 f"**Status:** silent (empty output)\n"
             )
-            return True, silent_doc, SILENT_MARKER, None
+            return CronRunResult(True, silent_doc, SILENT_MARKER, None)
 
         doc = (
             f"# Cron Job: {job_name}\n\n"
@@ -1432,7 +1457,7 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             f"---\n\n"
             f"{output}\n"
         )
-        return True, doc, output, None
+        return CronRunResult(True, doc, output, None)
 
     # ---------------------------------------------------------------
     # Default (LLM) path — import and construct the agent machinery now
@@ -1471,7 +1496,7 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
                 f"**Run Time:** {_hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
                 "Script gate returned `wakeAgent=false` — agent skipped.\n"
             )
-            return True, silent_doc, SILENT_MARKER, None
+            return CronRunResult(True, silent_doc, SILENT_MARKER, None)
 
     try:
         prompt = _build_job_prompt(job, prerun_script=prerun_script)
@@ -1497,10 +1522,10 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             "and the match is a false positive, rephrase the content to avoid "
             "the threat pattern (`tools/cronjob_tools.py::_CRON_THREAT_PATTERNS`)."
         )
-        return False, blocked_doc, "", str(block_exc)
+        return CronRunResult(False, blocked_doc, "", str(block_exc))
     if prompt is None:
         logger.info("Job '%s': script produced no output, skipping AI call.", job_name)
-        return True, "", SILENT_MARKER, None
+        return CronRunResult(True, "", SILENT_MARKER, None)
     origin = _resolve_origin(job)
     # A scheduled task is a long-lived conversation. Every tick reuses the
     # same deterministic session so scheduled runs and later web follow-ups
@@ -1758,6 +1783,45 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
                 job_id, _mcp_exc,
             )
 
+        def _capture_artifact_progress(
+            event_type: str,
+            _tool_name: str = None,
+            _preview: str = None,
+            _args: Any = None,
+            **kwargs: Any,
+        ) -> None:
+            if event_type != "tool.completed" or not _owner:
+                return
+            result = kwargs.get("result")
+            if isinstance(result, str):
+                try:
+                    result = json.loads(result)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    return
+            if not isinstance(result, dict):
+                return
+            candidates = []
+            if isinstance(result.get("artifact"), dict):
+                candidates.append(result["artifact"])
+            if isinstance(result.get("artifacts"), list):
+                candidates.extend(
+                    item for item in result["artifacts"] if isinstance(item, dict)
+                )
+            if not candidates:
+                return
+            from gateway.business_artifacts import get_artifact, public_artifact
+
+            seen = {str(item.get("id") or "") for item in captured_artifacts}
+            for candidate in candidates:
+                artifact_id = str(candidate.get("id") or "")
+                if not artifact_id or artifact_id in seen:
+                    continue
+                owned = get_artifact(_owner, artifact_id)
+                if owned is None:
+                    continue
+                captured_artifacts.append(public_artifact(owned))
+                seen.add(artifact_id)
+
         agent = AIAgent(
             model=model,
             api_key=runtime.get("api_key"),
@@ -1789,6 +1853,7 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             platform="cron",
             session_id=_cron_session_id,
             session_db=_session_db,
+            tool_progress_callback=_capture_artifact_progress,
         )
         
         # Run the agent with an *inactivity*-based timeout: the job can run
@@ -1933,7 +1998,13 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
 """
         
         logger.info("Job '%s' completed successfully", job_name)
-        return True, output, final_response, None
+        return CronRunResult(
+            True,
+            output,
+            final_response,
+            None,
+            artifacts=list(captured_artifacts),
+        )
         
     except Exception as e:
         error_msg = f"{type(e).__name__}: {str(e)}"
@@ -1957,7 +2028,13 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
 
 {public_error}
 """
-        return False, output, "", _CronErrorText(error_msg, error_contract)
+        return CronRunResult(
+            False,
+            output,
+            "",
+            _CronErrorText(error_msg, error_contract),
+            artifacts=list(captured_artifacts),
+        )
 
     finally:
         reset_current_cron_session(_cron_context_token)
@@ -2092,7 +2169,8 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
         def _process_job(job: dict) -> bool:
             """Run one due job end-to-end: execute, save, deliver, mark."""
             try:
-                success, output, final_response, error = run_job(job)
+                run_result = run_job(job)
+                success, output, final_response, error = run_result
                 error_contract = getattr(error, "contract", None)
                 if not success and not isinstance(error_contract, dict):
                     error_contract = build_run_error(
@@ -2140,6 +2218,29 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
                         run_id=job["id"],
                     )
                     public_error = error_contract["error_message"]
+
+                if output_file and Path(output_file).is_file():
+                    try:
+                        save_job_output_metadata(
+                            output_file,
+                            {
+                                "status": "completed" if success else "failed",
+                                "source": "scheduled",
+                                "prompt": str(job.get("prompt") or ""),
+                                "result": final_response if success else public_error,
+                                "artifacts": (
+                                    list(getattr(run_result, "artifacts", []) or [])
+                                    if success
+                                    else []
+                                ),
+                            },
+                        )
+                    except (OSError, TypeError, ValueError) as metadata_exc:
+                        logger.warning(
+                            "Job '%s': failed to save structured run metadata: %s",
+                            job["id"],
+                            metadata_exc,
+                        )
 
                 mark_job_run(
                     job["id"],

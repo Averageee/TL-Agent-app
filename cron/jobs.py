@@ -1148,6 +1148,43 @@ def save_job_output(job_id: str, output: str):
     return output_file
 
 
+def save_job_output_metadata(output_file: str | Path, metadata: Dict[str, Any]) -> Path:
+    """Atomically save structured metadata beside a persisted Markdown run."""
+    path = Path(output_file).resolve()
+    output_root = OUTPUT_DIR.resolve()
+    try:
+        path.relative_to(output_root)
+    except ValueError as exc:
+        raise ValueError("Cron output metadata path escapes the output directory") from exc
+    if path.suffix.lower() != ".md" or not path.is_file():
+        raise ValueError("Cron output metadata requires an existing Markdown run")
+
+    metadata_path = path.with_suffix(".run.json")
+    payload = {
+        "schema_version": 1,
+        **dict(metadata or {}),
+    }
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(path.parent),
+        suffix=".tmp",
+        prefix=".run_metadata_",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        atomic_replace(tmp_path, metadata_path)
+        _secure_file(metadata_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return metadata_path
+
+
 # =============================================================================
 # Skill reference rewriting (curator integration)
 # =============================================================================

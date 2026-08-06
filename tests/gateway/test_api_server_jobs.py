@@ -10,7 +10,9 @@ Covers:
 - Cron module unavailability (501 when _CRON_AVAILABLE is False)
 """
 
+import io
 import logging
+import zipfile
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -61,6 +63,16 @@ def _create_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_patch("/api/jobs/{job_id}", adapter._handle_update_job)
     app.router.add_delete("/api/jobs/{job_id}", adapter._handle_delete_job)
     app.router.add_get("/api/jobs/{job_id}/conversation", adapter._handle_job_conversation)
+    app.router.add_get("/api/jobs/{job_id}/output", adapter._handle_job_output)
+    app.router.add_post("/api/jobs/{job_id}/output/download", adapter._handle_job_output_download)
+    app.router.add_get(
+        "/api/jobs/{job_id}/output/{run_id}/download",
+        adapter._handle_job_run_download,
+    )
+    app.router.add_get(
+        "/api/jobs/{job_id}/output/{run_id}/conversation",
+        adapter._handle_job_run_conversation,
+    )
     app.router.add_post("/api/jobs/{job_id}/pause", adapter._handle_pause_job)
     app.router.add_post("/api/jobs/{job_id}/resume", adapter._handle_resume_job)
     app.router.add_post("/api/jobs/{job_id}/run", adapter._handle_run_job)
@@ -936,3 +948,160 @@ class TestCronPromptScanParity:
                 })
                 assert resp.status == 200
                 mock_update.assert_called_once()
+
+
+class TestJobExecutionResults:
+    @pytest.mark.asyncio
+    async def test_legacy_success_result_falls_back_to_markdown(self, adapter, tmp_path):
+        from cron.jobs import save_job_output
+
+        output_root = tmp_path / "output"
+        with patch("cron.jobs.OUTPUT_DIR", output_root):
+            output_file = save_job_output(
+                VALID_JOB_ID,
+                "# Cron Job: test-job\n\n## Prompt\n\ndo something\n\n## Response\n\nplain result\n",
+            )
+            app = _create_app(adapter)
+            async with TestClient(TestServer(app)) as cli:
+                with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                    f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+                ):
+                    response = await cli.get(f"/api/jobs/{VALID_JOB_ID}/output")
+                    assert response.status == 200
+                    run = (await response.json())["runs"][0]
+                    assert run["status"] == "completed"
+                    assert run["content"] == "plain result"
+                    assert run["file_count"] == 1
+                    assert run["artifacts"] == []
+
+                    download = await cli.get(
+                        f"/api/jobs/{VALID_JOB_ID}/output/{output_file.stem}/download"
+                    )
+                    assert download.status == 200
+                    assert download.content_type == "text/markdown"
+                    assert "plain result" in await download.text()
+
+    @pytest.mark.asyncio
+    async def test_failed_result_cannot_be_downloaded(self, adapter, tmp_path):
+        from cron.jobs import save_job_output
+
+        output_root = tmp_path / "output"
+        with patch("cron.jobs.OUTPUT_DIR", output_root):
+            output_file = save_job_output(
+                VALID_JOB_ID,
+                "# Cron Job: test-job (FAILED)\n\n## Error\n\nnetwork unavailable\n",
+            )
+            app = _create_app(adapter)
+            async with TestClient(TestServer(app)) as cli:
+                with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                    f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+                ):
+                    response = await cli.get(
+                        f"/api/jobs/{VALID_JOB_ID}/output/{output_file.stem}/download"
+                    )
+                    assert response.status == 409
+                    assert (await response.json())["error"]["code"] == "job_run_not_text_download"
+
+    @pytest.mark.asyncio
+    async def test_zip_download_requires_seven_files_and_preserves_sources(self, adapter, tmp_path):
+        source_files = []
+        artifacts = []
+        for index in range(7):
+            path = tmp_path / f"source-{index}.txt"
+            path.write_text(f"source {index}", encoding="utf-8")
+            source_files.append(path)
+            artifacts.append({
+                "id": f"artifact-{index}",
+                "filename": path.name,
+                "download_url": f"/api/business-artifacts/artifact-{index}/download",
+                "bytes": path.stat().st_size,
+            })
+        record = {
+            "id": "2026-08-06_09-07-56",
+            "timestamp": "2026-08-06_09-07-56",
+            "status": "completed",
+            "content": "done",
+            "prompt": "create files",
+            "artifacts": artifacts,
+        }
+
+        def get_artifact(_owner, artifact_id):
+            index = int(artifact_id.rsplit("-", 1)[1])
+            path = source_files[index]
+            return {
+                "id": artifact_id,
+                "filename": path.name,
+                "path": path,
+                "bytes": path.stat().st_size,
+            }
+
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+            ), patch.object(
+                adapter, "_cron_run_record_by_id", return_value=record
+            ), patch(
+                "gateway.business_artifacts.get_artifact", side_effect=get_artifact
+            ):
+                six = await cli.post(
+                    f"/api/jobs/{VALID_JOB_ID}/output/download",
+                    json={"items": [{
+                        "run_id": record["id"],
+                        "artifact_ids": [item["id"] for item in artifacts[:6]],
+                    }]},
+                )
+                assert six.status == 400
+
+                seven = await cli.post(
+                    f"/api/jobs/{VALID_JOB_ID}/output/download",
+                    json={"items": [{
+                        "run_id": record["id"],
+                        "artifact_ids": [item["id"] for item in artifacts],
+                    }]},
+                )
+                assert seven.status == 200
+                assert seven.content_type == "application/zip"
+                with zipfile.ZipFile(io.BytesIO(await seven.read())) as archive:
+                    assert len(archive.namelist()) == 7
+                    assert archive.read(f"{record['id']}/source-0.txt") == b"source 0"
+
+    def test_same_run_reuses_one_followup_session(self, adapter):
+        class FakeSessionDB:
+            def __init__(self):
+                self.sessions = {"cron_aabbccddeeff": {"model": "test-model"}}
+                self.messages = {}
+                self.created = []
+
+            def get_session(self, session_id):
+                return self.sessions.get(session_id)
+
+            def create_session(self, session_id, platform, **kwargs):
+                self.created.append((session_id, platform, kwargs))
+                self.sessions[session_id] = {"model": kwargs.get("model") or ""}
+
+            def replace_messages(self, session_id, messages):
+                self.messages[session_id] = list(messages)
+
+            def set_session_title(self, _session_id, _title):
+                return None
+
+            def get_messages_as_conversation(self, session_id):
+                return list(self.messages.get(session_id, []))
+
+        db = FakeSessionDB()
+        adapter._ensure_session_db = MagicMock(return_value=db)
+        record = {
+            "id": "2026-08-06_09-07-56",
+            "status": "completed",
+            "prompt": "do something",
+            "content": "done",
+            "artifacts": [],
+        }
+
+        first = adapter._cron_run_conversation_task(SAMPLE_JOB, "u1001", record)
+        second = adapter._cron_run_conversation_task(SAMPLE_JOB, "u1001", record)
+
+        assert first["conversation"]["sessionId"] == second["conversation"]["sessionId"]
+        assert first["conversation"]["sessionId"].startswith("cronrun_aabbccddeeff_")
+        assert len(db.created) == 1

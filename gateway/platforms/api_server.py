@@ -43,10 +43,12 @@ import socket as _socket
 import re
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 import unicodedata
 import uuid
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -870,6 +872,7 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         self._web_user_skills_lock = threading.Lock()
         self._web_skill_lock = threading.RLock()
         self._conversation_share_lock = threading.RLock()
+        self._cron_run_conversation_lock = threading.Lock()
 
     @staticmethod
     def _parse_cors_origins(value: Any) -> tuple[str, ...]:
@@ -2110,7 +2113,7 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
             lines.extend([str(task["summary"]), ""])
         metadata = [
             ("模型", conversation.get("modelLabel") or conversation.get("model")),
-            ("专家", (conversation.get("expert") or {}).get("name") if isinstance(conversation.get("expert"), dict) else ""),
+            ("角色", (conversation.get("expert") or {}).get("name") if isinstance(conversation.get("expert"), dict) else ""),
             ("技能", "、".join(str(x) for x in conversation.get("skills") or [])),
             ("知识库", "、".join(str(x) for x in conversation.get("knowledgeBases") or [])),
         ]
@@ -2465,8 +2468,9 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
             model = str(item.get("model") or "").strip()
             if not model or model.casefold() in {"auto", "hermes agent", "hermes-agent"}:
                 model = self._default_runtime_model_name()
-            key = model.casefold()
-            canonical = canonical_names.get(key)
+            raw_key = model.casefold()
+            canonical = canonical_names.get(raw_key)
+            key = (canonical or model).casefold()
             metric = grouped.setdefault(key, {"label": canonical or model, "count": 0})
             if canonical:
                 metric["label"] = canonical
@@ -2492,13 +2496,31 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         if auth_err:
             return auth_err
         cutoff = time.time() - 30 * 86400
+        canonical_kb_names: Dict[str, str] = {}
+        try:
+            path = self._web_catalog_path()
+            if path.exists():
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                knowledge_bases = loaded.get("knowledgeBases") if isinstance(loaded, dict) else []
+                for item in knowledge_bases if isinstance(knowledge_bases, list) else []:
+                    if not isinstance(item, dict) or item.get("enabled", True) is False:
+                        continue
+                    name = str(item.get("name") or "").strip()
+                    if name:
+                        canonical_kb_names[name.casefold()] = name
+        except (OSError, json.JSONDecodeError, TypeError):
+            logger.warning("[api_server] dashboard knowledge catalog read failed", exc_info=True)
+
         totals: Dict[str, Dict[str, int]] = {}
         for item in self._read_dashboard_run_metrics():
             if float(item.get("created_at") or 0) < cutoff or int(item.get("kb_search_attempts") or 0) <= 0:
                 continue
             hit = int(item.get("kb_search_hits") or 0) > 0
             for name in item.get("knowledge_bases") or []:
-                metric = totals.setdefault(str(name), {"attempts": 0, "hits": 0})
+                canonical = canonical_kb_names.get(str(name).strip().casefold())
+                if not canonical:
+                    continue
+                metric = totals.setdefault(canonical, {"attempts": 0, "hits": 0})
                 metric["attempts"] += 1
                 metric["hits"] += int(hit)
         items = [
@@ -4897,7 +4919,7 @@ LIMIT 10001
                 if isinstance(expert, dict) and name in (expert.get("toolsets") or []):
                     references.append({
                         "type": "expert",
-                        "name": str(expert.get("name") or expert.get("id") or "未命名专家"),
+                        "name": str(expert.get("name") or expert.get("id") or "未命名角色"),
                     })
         except (OSError, json.JSONDecodeError, TypeError):
             pass
@@ -5334,7 +5356,7 @@ LIMIT 10001
             if references:
                 return web.json_response({
                     "error": {
-                        "message": "该 MCP 仍被专家或技能引用，请先解绑",
+                        "message": "该 MCP 仍被角色或技能引用，请先解绑",
                         "type": "invalid_request_error",
                         "code": "mcp_in_use",
                         "references": references,
@@ -9675,6 +9697,148 @@ LIMIT 10001
     def _cron_conversation_session_id(job_id: str) -> str:
         return f"cron_{job_id}"
 
+    @staticmethod
+    def _cron_run_conversation_session_id(job_id: str, run_id: str) -> str:
+        digest = hashlib.sha256(str(run_id).encode("utf-8")).hexdigest()[:16]
+        return f"cronrun_{job_id}_{digest}"
+
+    @staticmethod
+    def _cron_output_section(document: str, heading: str) -> str:
+        match = re.search(
+            rf"(?ms)^##\s+{re.escape(heading)}\s*$\n(.*?)(?=^##\s+|\Z)",
+            str(document or ""),
+        )
+        return match.group(1).strip() if match else ""
+
+    @classmethod
+    def _legacy_cron_result(cls, document: str, status: str) -> str:
+        heading = "Error" if status == "failed" else "Response"
+        section = cls._cron_output_section(document, heading)
+        if section:
+            return section
+        separator = re.split(r"(?m)^---\s*$", str(document or ""), maxsplit=1)
+        if len(separator) == 2 and separator[1].strip():
+            return separator[1].strip()
+        return "本次执行无新增内容" if status == "completed" else "运行失败"
+
+    @staticmethod
+    def _safe_cron_run_id(value: Any) -> str:
+        run_id = str(value or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", run_id):
+            raise ValueError("invalid cron run id")
+        return run_id
+
+    @staticmethod
+    def _owned_cron_run_artifacts(owner: str, items: Any) -> List[Dict[str, Any]]:
+        from gateway.business_artifacts import get_artifact, public_artifact
+
+        artifacts: List[Dict[str, Any]] = []
+        seen = set()
+        for item in items if isinstance(items, list) else []:
+            artifact_id = str(item.get("id") or "") if isinstance(item, dict) else ""
+            if not artifact_id or artifact_id in seen:
+                continue
+            artifact = get_artifact(owner, artifact_id)
+            if artifact is None:
+                continue
+            artifacts.append(public_artifact(artifact))
+            seen.add(artifact_id)
+            if len(artifacts) >= 200:
+                break
+        return artifacts
+
+    def _cron_run_record(
+        self,
+        job: Dict[str, Any],
+        owner: str,
+        output_file: Path,
+    ) -> Dict[str, Any]:
+        document = output_file.read_text(encoding="utf-8")
+        metadata: Dict[str, Any] = {}
+        metadata_path = output_file.with_suffix(".run.json")
+        if metadata_path.is_file():
+            loaded = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                metadata = loaded
+
+        raw_status = str(metadata.get("status") or "").strip().lower()
+        if raw_status not in {"completed", "failed", "cancelled"}:
+            failure_markers = (
+                "(failed)",
+                "**status:** failed",
+                "**status:** script failed",
+                "**status:** blocked",
+                "## error",
+            )
+            lowered = document.lower()
+            raw_status = "failed" if any(marker in lowered for marker in failure_markers) else "completed"
+
+        artifact_items = metadata.get("artifacts")
+        if not isinstance(artifact_items, list):
+            artifact_items = []
+            artifacts_path = output_file.with_suffix(".artifacts.json")
+            if artifacts_path.is_file():
+                loaded = json.loads(artifacts_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    artifact_items = loaded
+        artifacts = (
+            self._owned_cron_run_artifacts(owner, artifact_items)
+            if raw_status == "completed"
+            else []
+        )
+        result = str(metadata.get("result") or "").strip()
+        if not result:
+            result = self._legacy_cron_result(document, raw_status)
+        prompt = str(metadata.get("prompt") or job.get("prompt") or "").strip()
+        return {
+            "id": output_file.stem,
+            "timestamp": output_file.stem,
+            "status": raw_status,
+            "content": result,
+            "prompt": prompt,
+            "artifacts": artifacts,
+            "downloadable": raw_status == "completed",
+            "file_count": len(artifacts) if artifacts else (1 if raw_status == "completed" else 0),
+            "source_run_id": str(metadata.get("source_run_id") or ""),
+        }
+
+    def _cron_run_records(
+        self,
+        job: Dict[str, Any],
+        owner: str,
+        *,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        from cron.jobs import _job_output_dir
+
+        output_dir = _job_output_dir(str(job.get("id") or ""))
+        records = []
+        if not output_dir.exists():
+            return records
+        for output_file in sorted(output_dir.glob("*.md"), reverse=True)[:limit]:
+            try:
+                records.append(self._cron_run_record(job, owner, output_file))
+            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                logger.warning(
+                    "[api_server] skipped unreadable cron output %s",
+                    output_file.name,
+                )
+        return records
+
+    def _cron_run_record_by_id(
+        self,
+        job: Dict[str, Any],
+        owner: str,
+        run_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        from cron.jobs import _job_output_dir
+
+        safe_run_id = self._safe_cron_run_id(run_id)
+        output_file = _job_output_dir(str(job.get("id") or "")) / f"{safe_run_id}.md"
+        if not output_file.is_file():
+            return None
+        return self._cron_run_record(job, owner, output_file)
+
     def _read_web_conversation_tasks(self, user: str) -> List[Dict[str, Any]]:
         path = self._web_conv_path(user)
         if not path.exists():
@@ -9775,6 +9939,120 @@ LIMIT 10001
             },
         }
 
+    def _cron_run_conversation_task(
+        self,
+        job: Dict[str, Any],
+        owner: str,
+        record: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        job_id = str(job.get("id") or "")
+        run_id = str(record.get("id") or "")
+        session_id = self._cron_run_conversation_session_id(job_id, run_id)
+        db = self._ensure_session_db()
+        if db is None:
+            raise RuntimeError("Session database unavailable")
+
+        with self._cron_run_conversation_lock:
+            session = db.get_session(session_id)
+            if not session:
+                source_session = db.get_session(self._cron_conversation_session_id(job_id)) or {}
+                model = str(source_session.get("model") or "")
+                db.create_session(
+                    session_id,
+                    "api_server",
+                    user_id=owner,
+                    model=model or None,
+                )
+                result = str(record.get("content") or "")
+                if record.get("status") == "failed":
+                    result = f"本次自动化执行失败：\n\n{result}"
+                db.replace_messages(
+                    session_id,
+                    [
+                        {"role": "user", "content": str(record.get("prompt") or job.get("prompt") or "")},
+                        {"role": "assistant", "content": result},
+                    ],
+                )
+                db.set_session_title(
+                    session_id,
+                    f"{str(job.get('name') or '自动化任务')[:50]} · {run_id}",
+                )
+                session = db.get_session(session_id) or {"model": model}
+
+        messages = db.get_messages_as_conversation(session_id)
+        turns: List[Dict[str, Any]] = []
+        current_turn: Optional[Dict[str, Any]] = None
+        for message in messages if isinstance(messages, list) else []:
+            if not isinstance(message, dict):
+                continue
+            role = message.get("role")
+            text = self._llm_text_content(message.get("content"))
+            if role == "user" and text is not None:
+                if current_turn and current_turn.get("answer") is not None:
+                    turns.append(current_turn)
+                current_turn = {"user": text, "answer": None}
+            elif (
+                role == "assistant"
+                and current_turn is not None
+                and not message.get("tool_calls")
+                and text is not None
+            ):
+                current_turn["answer"] = text
+        if current_turn and current_turn.get("answer") is not None:
+            turns.append(current_turn)
+        if not turns:
+            raise RuntimeError("Cron run conversation has no messages")
+
+        history: List[Dict[str, str]] = []
+        ui_turns: List[Dict[str, Any]] = []
+        for index, turn in enumerate(turns):
+            user_text = str(turn["user"])
+            answer_text = str(turn["answer"])
+            history.extend((
+                {"role": "user", "content": user_text},
+                {"role": "assistant", "content": answer_text},
+            ))
+            ui_turns.append({
+                "user": user_text,
+                "process": [],
+                "reasoningText": "",
+                "answer": answer_text,
+                "status": "done",
+                "error": "",
+                "expanded": False,
+                "artifacts": list(record.get("artifacts") or []) if index == 0 else [],
+                "historyRecorded": True,
+            })
+
+        model = str((session or {}).get("model") or "")
+        return {
+            "automationJobId": job_id,
+            "automationRunId": run_id,
+            "title": f"{str(job.get('name') or '自动化任务')} · {run_id}",
+            "summary": "自动化执行结果独立追问",
+            "time": "自动化",
+            "status": "done",
+            "conversation": {
+                "live": True,
+                "sessionId": session_id,
+                "history": history,
+                "turns": ui_turns,
+                "knowledgeBase": None,
+                "expert": None,
+                "instructions": "",
+                "model": model,
+                "modelLabel": model or "Auto",
+                "toolsets": [],
+                "skills": [],
+                "skillInputs": {},
+                "skillObjects": [],
+                "teamMembers": [],
+                "knowledgeBases": [],
+                "attachments": [],
+                "attachmentIds": [],
+            },
+        }
+
     def _cron_conversation_is_ready(self, job_id: str) -> bool:
         try:
             db = self._ensure_session_db()
@@ -9833,6 +10111,58 @@ LIMIT 10001
             logger.warning("[api_server] failed to materialize cron conversation %s: %s", job_id, exc)
             return web.json_response(
                 _openai_error("任务对话暂不可用", code="job_conversation_unavailable"),
+                status=500,
+            )
+
+    async def _handle_job_run_conversation(self, request: "web.Request") -> "web.Response":
+        """Materialize one persisted automation execution as an isolated conversation."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        cron_err = self._check_jobs_available()
+        if cron_err:
+            return cron_err
+        job_id, id_err = self._check_job_id(request)
+        if id_err:
+            return id_err
+        owner, owner_err = self._check_job_owned(request, job_id)
+        if owner_err is not None:
+            return owner_err
+        job = _cron_get(job_id)
+        try:
+            run_id = self._safe_cron_run_id(request.match_info.get("run_id"))
+            record = self._cron_run_record_by_id(job, owner, run_id)
+            if record is None:
+                return web.json_response(
+                    _openai_error("执行记录不存在", code="job_run_not_found"),
+                    status=404,
+                )
+            task = self._cron_run_conversation_task(job, owner, record)
+            tasks = self._read_web_conversation_tasks(owner)
+            session_id = task["conversation"]["sessionId"]
+            tasks = [
+                item for item in tasks
+                if not (
+                    isinstance(item.get("conversation"), dict)
+                    and item["conversation"].get("sessionId") == session_id
+                )
+            ]
+            self._write_web_conversation_tasks(owner, [task, *tasks])
+            return web.json_response({"task": task}, headers={"Cache-Control": "no-store"})
+        except ValueError:
+            return web.json_response(
+                _openai_error("执行记录标识无效", code="invalid_job_run_id"),
+                status=400,
+            )
+        except (OSError, json.JSONDecodeError, TypeError, RuntimeError) as exc:
+            logger.warning(
+                "[api_server] failed to materialize cron run conversation %s/%s: %s",
+                job_id,
+                request.match_info.get("run_id"),
+                exc,
+            )
+            return web.json_response(
+                _openai_error("执行结果对话暂不可用", code="job_run_conversation_unavailable"),
                 status=500,
             )
 
@@ -10065,15 +10395,31 @@ LIMIT 10001
                 cleanup_warnings.append("session")
             try:
                 tasks = self._read_web_conversation_tasks(job_owner)
-                retained = [
-                    item for item in tasks
-                    if not (
-                        isinstance(item.get("conversation"), dict)
-                        and item["conversation"].get("sessionId") == session_id
+                removed_session_ids = []
+                retained = []
+                for item in tasks:
+                    conversation = item.get("conversation") if isinstance(item, dict) else None
+                    item_session_id = (
+                        str(conversation.get("sessionId") or "")
+                        if isinstance(conversation, dict)
+                        else ""
                     )
-                ]
+                    belongs_to_job = (
+                        str(item.get("automationJobId") or "") == job_id
+                        or item_session_id == session_id
+                    )
+                    if belongs_to_job:
+                        if item_session_id:
+                            removed_session_ids.append(item_session_id)
+                    else:
+                        retained.append(item)
                 if len(retained) != len(tasks):
                     self._write_web_conversation_tasks(job_owner, retained)
+                db = self._ensure_session_db()
+                if db is not None:
+                    for removed_session_id in set(removed_session_ids):
+                        if removed_session_id != session_id:
+                            db.delete_session(removed_session_id)
             except Exception as exc:
                 logger.warning("[api_server] failed to remove cron web conversation %s: %s", session_id, exc)
                 cleanup_warnings.append("web_conversation")
@@ -10158,33 +10504,209 @@ LIMIT 10001
         job_id, id_err = self._check_job_id(request)
         if id_err:
             return id_err
-        _job_owner, owner_err = self._check_job_owned(request, job_id)
+        job_owner, owner_err = self._check_job_owned(request, job_id)
         if owner_err is not None:
             return owner_err
         try:
-            from cron.jobs import _job_output_dir
-
-            d = _job_output_dir(job_id)
-            runs = []
-            if d.exists():
-                for f in sorted(d.glob("*.md"), reverse=True)[:20]:
-                    try:
-                        artifacts_path = f.with_suffix(".artifacts.json")
-                        artifacts = []
-                        if artifacts_path.is_file():
-                            loaded = json.loads(artifacts_path.read_text(encoding="utf-8"))
-                            if isinstance(loaded, list):
-                                artifacts = [item for item in loaded if isinstance(item, dict)]
-                        runs.append({
-                            "timestamp": f.stem,
-                            "content": f.read_text(encoding="utf-8"),
-                            "artifacts": artifacts,
-                        })
-                    except Exception:
-                        pass
-            return web.json_response({"runs": runs})
-        except Exception as e:
+            job = _cron_get(job_id)
+            return web.json_response(
+                {"runs": self._cron_run_records(job, job_owner)},
+                headers={"Cache-Control": "private, no-store"},
+            )
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as e:
             return web.json_response({"error": str(e)}, status=500)
+
+    @staticmethod
+    def _cron_run_markdown(job: Dict[str, Any], record: Dict[str, Any]) -> str:
+        return (
+            f"# {str(job.get('name') or '自动化任务')} · {record['timestamp']}\n\n"
+            f"## 任务提示词\n\n{str(record.get('prompt') or '')}\n\n"
+            f"## 执行结果\n\n{str(record.get('content') or '')}\n"
+        )
+
+    async def _handle_job_run_download(self, request: "web.Request") -> "web.Response":
+        """Download one successful text-only automation result as Markdown."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        cron_err = self._check_jobs_available()
+        if cron_err:
+            return cron_err
+        job_id, id_err = self._check_job_id(request)
+        if id_err:
+            return id_err
+        owner, owner_err = self._check_job_owned(request, job_id)
+        if owner_err is not None:
+            return owner_err
+        job = _cron_get(job_id)
+        try:
+            run_id = self._safe_cron_run_id(request.match_info.get("run_id"))
+            record = self._cron_run_record_by_id(job, owner, run_id)
+        except ValueError:
+            return web.json_response(
+                _openai_error("执行记录标识无效", code="invalid_job_run_id"),
+                status=400,
+            )
+        if record is None:
+            return web.json_response(
+                _openai_error("执行记录不存在", code="job_run_not_found"),
+                status=404,
+            )
+        if record.get("status") != "completed" or record.get("artifacts"):
+            return web.json_response(
+                _openai_error("该执行结果不能作为纯文字下载", code="job_run_not_text_download"),
+                status=409,
+            )
+        filename = f"{record['timestamp']}-result.md"
+        return web.Response(
+            text=self._cron_run_markdown(job, record),
+            headers={
+                "Content-Type": "text/markdown; charset=utf-8",
+                "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}",
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, no-store",
+            },
+        )
+
+    async def _handle_job_output_download(self, request: "web.Request") -> "web.Response":
+        """Stream a ZIP for seven or more selected files across successful runs."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        cron_err = self._check_jobs_available()
+        if cron_err:
+            return cron_err
+        job_id, id_err = self._check_job_id(request)
+        if id_err:
+            return id_err
+        owner, owner_err = self._check_job_owned(request, job_id)
+        if owner_err is not None:
+            return owner_err
+        body, body_err = await self._read_json_body(request)
+        if body_err:
+            return body_err
+        selections = body.get("items") if isinstance(body, dict) else None
+        if not isinstance(selections, list) or not selections or len(selections) > 20:
+            return web.json_response(
+                _openai_error("下载选择无效", code="invalid_job_download_selection"),
+                status=400,
+            )
+
+        job = _cron_get(job_id)
+        entries = []
+        unsupported = []
+        total_bytes = 0
+        from gateway.business_artifacts import get_artifact
+
+        for selection in selections:
+            if not isinstance(selection, dict):
+                continue
+            try:
+                run_id = self._safe_cron_run_id(selection.get("run_id"))
+                record = self._cron_run_record_by_id(job, owner, run_id)
+            except ValueError:
+                record = None
+                run_id = str(selection.get("run_id") or "")
+            if record is None:
+                return web.json_response(
+                    _openai_error("部分执行记录不存在", code="job_run_not_found"),
+                    status=404,
+                )
+            if record.get("status") != "completed":
+                unsupported.append(run_id)
+                continue
+
+            allowed_ids = {str(item.get("id") or "") for item in record.get("artifacts") or []}
+            requested_ids = selection.get("artifact_ids")
+            for artifact_id in requested_ids if isinstance(requested_ids, list) else []:
+                artifact_id = str(artifact_id or "")
+                if artifact_id not in allowed_ids:
+                    return web.json_response(
+                        _openai_error("下载文件不属于所选执行记录", code="invalid_job_artifact_selection"),
+                        status=400,
+                    )
+                artifact = get_artifact(owner, artifact_id)
+                if artifact is None:
+                    return web.json_response(
+                        _openai_error("所选文件不存在", code="job_artifact_not_found"),
+                        status=404,
+                    )
+                size = max(0, int(artifact.get("bytes") or 0))
+                total_bytes += size
+                entries.append((run_id, str(artifact.get("filename") or "file"), artifact["path"], None))
+
+            if selection.get("include_text") is True:
+                if record.get("artifacts"):
+                    return web.json_response(
+                        _openai_error("含源文件的执行记录不能重复生成 Markdown", code="invalid_job_text_selection"),
+                        status=400,
+                    )
+                markdown = self._cron_run_markdown(job, record).encode("utf-8")
+                total_bytes += len(markdown)
+                entries.append((run_id, "result.md", None, markdown))
+
+        if unsupported:
+            return web.json_response(
+                {
+                    **_openai_error("选择中包含失败或执行中的记录", code="job_runs_not_downloadable"),
+                    "unsupported_run_ids": unsupported,
+                },
+                status=409,
+            )
+        if len(entries) < 7 or len(entries) > 100 or total_bytes > 1024 * 1024 * 1024:
+            return web.json_response(
+                _openai_error("ZIP 下载需选择 7 至 100 个文件，且总大小不超过 1 GB", code="job_download_size_invalid"),
+                status=400,
+            )
+
+        def _safe_archive_name(value: str, default: str) -> str:
+            cleaned = re.sub(r"[\\/:*?\"<>|\x00-\x1f]", "_", str(value or "").strip())
+            return cleaned.strip(" .")[:120] or default
+
+        fd, zip_path_text = tempfile.mkstemp(prefix="tl-agent-automation-", suffix=".zip")
+        os.close(fd)
+        zip_path = Path(zip_path_text)
+        try:
+            used_names = set()
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+                for run_id, filename, source_path, content in entries:
+                    folder = _safe_archive_name(run_id, "run")
+                    original = _safe_archive_name(filename, "file")
+                    candidate = f"{folder}/{original}"
+                    duplicate = 2
+                    while candidate.casefold() in used_names:
+                        suffix = Path(original).suffix
+                        candidate = f"{folder}/{Path(original).stem}-{duplicate}{suffix}"
+                        duplicate += 1
+                    used_names.add(candidate.casefold())
+                    if source_path is not None:
+                        archive.write(source_path, arcname=candidate)
+                    else:
+                        archive.writestr(candidate, content)
+
+            archive_name = _safe_archive_name(str(job.get("name") or "自动化任务"), "自动化任务") + "-执行结果.zip"
+            response = web.StreamResponse(
+                headers={
+                    "Content-Type": "application/zip",
+                    "Content-Disposition": f"attachment; filename*=UTF-8''{quote(archive_name, safe='')}",
+                    "X-Content-Type-Options": "nosniff",
+                    "Cache-Control": "private, no-store",
+                },
+            )
+            await response.prepare(request)
+            with zip_path.open("rb") as handle:
+                while True:
+                    chunk = handle.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    await response.write(chunk)
+            await response.write_eof()
+            return response
+        finally:
+            try:
+                zip_path.unlink()
+            except OSError:
+                pass
 
     async def _handle_run_job_now(self, request: "web.Request") -> "web.Response":
         """POST /api/jobs/{job_id}/run-now — 立即执行一次,过程经 SSE 实时推送。
@@ -10265,6 +10787,7 @@ LIMIT 10001
             failed_error = None
             failure: Dict[str, Any] = {}
             artifacts: List[Dict[str, Any]] = []
+            source_artifacts: List[Dict[str, Any]] = []
             try:
                 self._set_run_status(run_id, "running")
                 agent = self._create_agent(
@@ -10367,6 +10890,7 @@ LIMIT 10001
                     raw_artifacts = list(
                         self._run_statuses.get(run_id, {}).get("artifacts") or []
                     )
+                    source_artifacts = list(raw_artifacts)
                     if raw_artifacts:
                         from gateway.business_artifacts import finalize_artifacts
 
@@ -10426,7 +10950,7 @@ LIMIT 10001
             finally:
                 # 落盘运行记录,保证"查看记录"历史与定时执行一致。
                 try:
-                    from cron.jobs import save_job_output
+                    from cron.jobs import save_job_output, save_job_output_metadata
 
                     run_time = time.strftime("%Y-%m-%d %H:%M:%S")
                     body = (f"**Status:** failed\n\n{failed_error}" if failed_error
@@ -10440,11 +10964,17 @@ LIMIT 10001
                         f"{body}\n"
                     )
                     output_file = save_job_output(job_id, doc)
-                    if artifacts:
+                    persisted_status = str(
+                        self._run_statuses.get(run_id, {}).get("status") or ""
+                    )
+                    if persisted_status not in {"completed", "failed", "cancelled"}:
+                        persisted_status = "failed" if failed_error else "completed"
+                    persisted_artifacts = source_artifacts if persisted_status == "completed" else []
+                    if persisted_artifacts:
                         artifacts_path = output_file.with_suffix(".artifacts.json")
                         artifacts_tmp = artifacts_path.with_suffix(".json.tmp")
                         artifacts_tmp.write_text(
-                            json.dumps(artifacts, ensure_ascii=False),
+                            json.dumps(persisted_artifacts, ensure_ascii=False),
                             encoding="utf-8",
                         )
                         artifacts_tmp.replace(artifacts_path)
@@ -10452,6 +10982,21 @@ LIMIT 10001
                             os.chmod(artifacts_path, 0o600)
                         except OSError:
                             pass
+                    save_job_output_metadata(
+                        output_file,
+                        {
+                            "status": persisted_status,
+                            "source": "run-now",
+                            "source_run_id": run_id,
+                            "prompt": str(job.get("prompt") or ""),
+                            "result": (
+                                failed_error
+                                if persisted_status == "failed"
+                                else ("已取消" if persisted_status == "cancelled" else final_response)
+                            ),
+                            "artifacts": persisted_artifacts,
+                        },
+                    )
                 except Exception:
                     logger.exception("[api_server] run-now save_job_output failed for %s", job_id)
                 try:
@@ -11175,7 +11720,7 @@ LIMIT 10001
             if parts:
                 parts.append("")
             parts.extend([
-                f'[IMPORTANT: 已为当前专家启用「{name}」技能,请遵循其说明。完整内容如下。]',
+                f'[IMPORTANT: 已为当前角色启用「{name}」技能,请遵循其说明。完整内容如下。]',
                 "",
                 content,
             ])
@@ -11276,7 +11821,7 @@ LIMIT 10001
             return ""
         roster = "\n\n".join(blocks)
         return (
-            "# 你是专家团团长\n"
+            "# 你是角色团团长\n"
             "下面是你的团队成员及其完整配置（人设 / 方法论 / 技能 / 可用工具）。处理任务时：\n"
             "1) 把任务拆解成若干子任务；\n"
             "2) 用 delegate_task 工具把每个子任务派给最合适的成员——在 context 参数里**原样写入下方该成员的完整配置块**，"
@@ -12336,6 +12881,15 @@ LIMIT 10001
             self._app.router.add_post("/api/jobs/{job_id}/resume", self._handle_resume_job)
             self._app.router.add_post("/api/jobs/{job_id}/run", self._handle_run_job)
             self._app.router.add_get("/api/jobs/{job_id}/output", self._handle_job_output)
+            self._app.router.add_post("/api/jobs/{job_id}/output/download", self._handle_job_output_download)
+            self._app.router.add_get(
+                "/api/jobs/{job_id}/output/{run_id}/download",
+                self._handle_job_run_download,
+            )
+            self._app.router.add_get(
+                "/api/jobs/{job_id}/output/{run_id}/conversation",
+                self._handle_job_run_conversation,
+            )
             self._app.router.add_get("/api/jobs/{job_id}/conversation", self._handle_job_conversation)
             self._app.router.add_post("/api/jobs/{job_id}/run-now", self._handle_run_job_now)
             # Structured event streaming

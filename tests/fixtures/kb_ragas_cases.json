@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-08-06T03:19:39.407164+00:00",
+  "generator": "GLM-5.2",
+  "sampling": "2 cases for KBs with <=10 chunks; 3 for large single-doc KBs; 1 per doc for multi-doc KBs",
+  "cases": [
+    {
+      "case_id": "kb-01",
+      "kb_name": "化验水质指标",
+      "question": "城镇污水处理厂出水化学需氧量COD_Cr的一级A限值是多少？",
+      "reference_answer": "≤ 50 mg/L",
+      "reference_source": "出水水质指标检测方法与含义.md#1"
+    },
+    {
+      "case_id": "kb-02",
+      "kb_name": "化验水质指标",
+      "question": "溶解氧DO的好氧区过程控制指标范围是多少？",
+      "reference_answer": "2~4 mg/L",
+      "reference_source": "出水水质指标检测方法与含义.md#3"
+    },
+    {
+      "case_id": "kb-03",
+      "kb_name": "工艺运行SOP",
+      "question": "在活性污泥法A²O工艺中，厌氧区、缺氧区和好氧区的溶解氧DO推荐范围分别是多少？",
+      "reference_answer": "厌氧区DO < 0.2 mg/L，缺氧区DO < 0.5 mg/L，好氧区DO为2.0 ~ 4.0 mg/L（末端不低于2.0 mg/L）。",
+      "reference_source": "活性污泥法AAO工艺运行控制要点.md#1"
+    },
+    {
+      "case_id": "kb-04",
+      "kb_name": "工艺运行SOP",
+      "question": "AAO工艺运行中出水总氮升高的原因及处理方法是什么？",
+      "reference_answer": "原因为缺氧段碳源不足或内回流比低；处理方法为投加碳源（如乙酸钠）、提高内回流。",
+      "reference_source": "活性污泥法AAO工艺运行控制要点.md#3"
+    },
+    {
+      "case_id": "kb-05",
+      "kb_name": "招标文件正文",
+      "question": "马鞍山经开区排水设施提升改造项目一期工程-排水专项信息化管控平台工程项目的招标人和招标代理机构分别是什么？",
+      "reference_answer": "招标人是马鞍山经济技术开发区建设投资有限公司，招标代理机构是安徽兴马公共资源交易集团有限公司。",
+      "reference_source": "招标文件正文.docx#1"
+    },
+    {
+      "case_id": "kb-06",
+      "kb_name": "招标文件正文",
+      "question": "中标人须在什么时限内提供符合规定形式的履约担保？",
+      "reference_answer": "中标通知书发出后，中标人须在签订合同前提供符合规定形式之一的履约担保，否则视为放弃中标。",
+      "reference_source": "招标文件正文.docx#95"
+    },
+    {
+      "case_id": "kb-07",
+      "kb_name": "招标文件正文",
+      "question": "投标人获得职业健康安全管理体系认证且在有效期内可得多少分？在什么情况下评委会不予计分？",
+      "reference_answer": "得2分。未附证书扫描件（或影印件）且不符合要求，或经评委会登录中国国家认证认可监督管理委员会官方网站查询认证证书为非有效状态的，评委不予计分。",
+      "reference_source": "招标文件正文.docx#189"
+    },
+    {
+      "case_id": "kb-08",
+      "kb_name": "排放标准规范",
+      "question": "在《城镇污水处理厂污染物排放标准》（GB 18918-2002）中，基本控制项目和选择控制项目分别共有多少项？",
+      "reference_answer": "基本控制项目共12项，选择控制项目共43项。",
+      "reference_source": "GB18918-2002城镇污水处理厂污染物排放标准要点.md#1"
+    },
+    {
+      "case_id": "kb-09",
+      "kb_name": "排放标准规范",
+      "question": "在GB18918-2002城镇污水处理厂污染物排放标准中，一级A标准对COD、氨氮、TP和TN的排放限值分别是多少？",
+      "reference_answer": "COD≤50、氨氮≤5、TP≤0.5、TN≤15。",
+      "reference_source": "GB18918-2002城镇污水处理厂污染物排放标准要点.md#3"
+    },
+    {
+      "case_id": "kb-10",
+      "kb_name": "智慧水务系统功能细化拓展策划说明书_深化修改版",
+      "question": "智慧水务系统的数据层统一接入哪些类型的数据？",
+      "reference_answer": "SCADA、在线监测、视频、GIS、工单、气象水文和外部部门数据。",
+      "reference_source": "智慧水务系统功能细化拓展策划说明书_深化修改版.docx#1"
+    },
+    {
+      "case_id": "kb-11",
+      "kb_name": "智慧水务系统功能细化拓展策划说明书_深化修改版",
+      "question": "水位详情的数据来源包括哪些？",
+      "reference_answer": "预案库、泵站/闸门状态、雨水情数据、人员车辆资源、调令记录和反馈结果。",
+      "reference_source": "智慧水务系统功能细化拓展策划说明书_深化修改版.docx#71"
+    },
+    {
+      "case_id": "kb-12",
+      "kb_name": "智慧水务系统功能细化拓展策划说明书_深化修改版",
+      "question": "智慧水务系统中，权限安全功能包含哪些具体控制项？",
+      "reference_answer": "登录、角色、数据范围、导出、调度控制、审计日志",
+      "reference_source": "智慧水务系统功能细化拓展策划说明书_深化修改版.docx#140"
+    },
+    {
+      "case_id": "kb-13",
+      "kb_name": "污水处理厂",
+      "question": "智慧水务AI调度水厂在预处理系统阶段记录的传感器数据由SCADA系统同步更新，其数据延迟要求是多少？",
+      "reference_answer": "小于2秒",
+      "reference_source": "智慧水务AI调度水厂.pdf#3"
+    },
+    {
+      "case_id": "kb-14",
+      "kb_name": "污水处理厂",
+      "question": "印染废水处理厂在生化处理系统阶段记录传感器数据时，SCADA系统同步更新的数据延迟是多少？",
+      "reference_answer": "小于2秒",
+      "reference_source": "印染废水处理厂.pdf#5"
+    },
+    {
+      "case_id": "kb-15",
+      "kb_name": "污水处理厂",
+      "question": "垃圾渗滤液处理厂深度处理系统在第2天运行周期内，SCADA系统同步更新传感器数据的延迟时间是多少？",
+      "reference_answer": "小于2秒",
+      "reference_source": "垃圾渗滤液处理厂.pdf#7"
+    },
+    {
+      "case_id": "kb-16",
+      "kb_name": "污水处理厂",
+      "question": "自来水净水厂在污泥处理系统模块中检测到变化的关键运行参数包括哪些指标？",
+      "reference_answer": "COD、NH3-N及SS指标",
+      "reference_source": "自来水净水厂.pdf#9"
+    },
+    {
+      "case_id": "kb-17",
+      "kb_name": "污水处理厂",
+      "question": "再生水回用深度处理厂在第3天运行周期内，处理负荷的波动范围是多少？",
+      "reference_answer": "±15%",
+      "reference_source": "再生水回用深度处理厂.pdf#12"
+    },
+    {
+      "case_id": "kb-18",
+      "kb_name": "污水处理厂",
+      "question": "MBR乡镇污水处理站自动控制系统第4次巡检的结果是什么？",
+      "reference_answer": "设备无异常，但存在轻微污泥沉降波动。",
+      "reference_source": "MBR乡镇污水处理站.pdf#14"
+    },
+    {
+      "case_id": "kb-19",
+      "kb_name": "污水处理厂",
+      "question": "工业园区高盐废水处理厂在能耗分析阶段运行过程中，SCADA系统同步更新的数据延迟小于多少秒？",
+      "reference_answer": "小于2秒",
+      "reference_source": "工业园区高盐废水处理厂.pdf#17"
+    },
+    {
+      "case_id": "kb-20",
+      "kb_name": "污水处理厂",
+      "question": "城东AAO污水处理厂在优化策略阶段，SCADA系统同步更新传感器数据的数据延迟是多少？",
+      "reference_answer": "小于2秒",
+      "reference_source": "城东AAO污水处理厂.pdf#19"
+    },
+    {
+      "case_id": "kb-21",
+      "kb_name": "设备维护",
+      "question": "污水处理厂设备检修前，进入受限空间需要满足哪些安全条件？",
+      "reference_answer": "检修前断电挂牌（LOTO），确认池内有毒有害气体（H₂S、甲烷）合格后方可进入受限空间。",
+      "reference_source": "污水处理主要设备巡检与维护规程.md#1"
+    },
+    {
+      "case_id": "kb-22",
+      "kb_name": "设备维护",
+      "question": "设备巡检记录中需要留趋势的关键参数有哪些？",
+      "reference_answer": "电流、温度、振动、压力。",
+      "reference_source": "污水处理主要设备巡检与维护规程.md#3"
+    }
+  ]
+}

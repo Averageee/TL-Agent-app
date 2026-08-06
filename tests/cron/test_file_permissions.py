@@ -73,6 +73,20 @@ class TestCronFilePermissions(unittest.TestCase):
             dir_mode = stat.S_IMODE(os.stat(job_dir).st_mode)
             self.assertEqual(dir_mode, 0o700)
 
+    def test_save_job_output_metadata_sets_0600(self):
+        output_dir = Path(self.tmpdir) / "output"
+        with patch("cron.jobs.OUTPUT_DIR", output_dir), \
+             patch("cron.jobs.CRON_DIR", Path(self.tmpdir)), \
+             patch("cron.jobs.ensure_dirs"):
+            output_dir.mkdir(parents=True, exist_ok=True)
+            from cron.jobs import save_job_output, save_job_output_metadata
+
+            output_file = save_job_output("test-job", "test output content")
+            metadata_file = save_job_output_metadata(output_file, {"status": "completed"})
+
+            file_mode = stat.S_IMODE(os.stat(metadata_file).st_mode)
+            self.assertEqual(file_mode, 0o600)
+
 
 class TestConfigFilePermissions(unittest.TestCase):
     """Verify config files get secure permissions."""
