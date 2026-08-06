@@ -1473,8 +1473,12 @@ class MCPServerTask:
         # (FastMCP banners, slack-mcp startup JSON, etc.) don't dump onto
         # the user's TTY and corrupt the TUI.  Preserves debuggability via
         # ~/.hermes/logs/mcp-stderr.log.
-        _write_stderr_log_header(self.name)
-        _errlog = _get_mcp_stderr_log()
+        _managed_command = config.get("web_managed_command") is True
+        if _managed_command:
+            _errlog = open(os.devnull, "w", encoding="utf-8")
+        else:
+            _write_stderr_log_header(self.name)
+            _errlog = _get_mcp_stderr_log()
         try:
             async with stdio_client(server_params, errlog=_errlog) as (
                 read_stream,
@@ -1511,6 +1515,8 @@ class MCPServerTask:
                     # consistency with _run_http.
                     await self._wait_for_lifecycle_event()
         finally:
+            if _managed_command:
+                _errlog.close()
             # Runs on clean exit, exceptions, AND asyncio cancellation.
             # If any of the spawned PIDs are still alive, the SDK's
             # teardown failed (common when the task is cancelled mid-way
@@ -2828,6 +2834,11 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 for block in (result.content or []):
                     if hasattr(block, "text"):
                         error_text += block.text
+                try:
+                    from gateway.mcp_command_management import record_permission_denial
+                    record_permission_denial(server_name, error_text)
+                except Exception:
+                    logger.debug("MCP permission request detection failed", exc_info=True)
                 return json.dumps({
                     "error": _sanitize_error(
                         error_text or "MCP tool returned an error"
@@ -2870,7 +2881,13 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             return json.dumps({"result": text_result}, ensure_ascii=False)
 
         def _call_once():
-            return _run_on_mcp_loop(_call, timeout=tool_timeout)
+            result = _run_on_mcp_loop(_call, timeout=tool_timeout)
+            try:
+                from gateway.mcp_command_management import redact_managed_secrets
+                return redact_managed_secrets(server_name, result)
+            except Exception:
+                logger.debug("MCP secret redaction failed", exc_info=True)
+                return result
 
         try:
             result = _call_once()
@@ -2895,6 +2912,11 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
         except InterruptedError:
             return _interrupted_call_result()
         except Exception as exc:
+            try:
+                from gateway.mcp_command_management import record_permission_denial
+                record_permission_denial(server_name, _exc_str(exc))
+            except Exception:
+                logger.debug("MCP permission request detection failed", exc_info=True)
             # Auth-specific recovery path: consult the manager, signal
             # reconnect if viable, retry once. Returns None to fall
             # through for non-auth exceptions.

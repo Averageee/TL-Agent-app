@@ -57,6 +57,7 @@ async def test_list_mcp_servers_marks_database_profiles_as_system_managed():
         "enabled": True,
         "managed_by": "database_profile",
         "deletable": False,
+        "status": "已加载",
         "tools": ["query", "schema"],
         "toolCount": 2,
         "profile_id": "oracle",
@@ -111,6 +112,26 @@ async def test_delete_url_mcp_disconnects_only_target():
         "existing": {"url": "https://existing.example/mcp"},
     }
     disconnect.assert_called_once_with("reports")
+
+
+@pytest.mark.asyncio
+async def test_delete_mcp_with_bindings_is_rejected_and_lists_references():
+    adapter = _admin_adapter()
+    adapter._mcp_binding_references = lambda _name: [{"type": "expert", "name": "铁路专家"}]
+    request = SimpleNamespace(match_info={"name": "reports"})
+
+    with patch("hermes_cli.config.read_raw_config", return_value={
+        "mcp_servers": {"reports": {"url": "https://mcp.example.com/service"}},
+    }), patch("hermes_cli.config.save_config") as save_config, \
+         patch("tools.mcp_tool.disconnect_mcp_server") as disconnect:
+        response = await adapter._handle_delete_mcp_server(request)
+
+    payload = json.loads(response.text)
+    assert response.status == 409
+    assert payload["error"]["code"] == "mcp_in_use"
+    assert payload["error"]["references"] == [{"type": "expert", "name": "铁路专家"}]
+    save_config.assert_not_called()
+    disconnect.assert_not_called()
 
 
 @pytest.mark.asyncio

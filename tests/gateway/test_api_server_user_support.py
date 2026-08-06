@@ -1104,9 +1104,10 @@ async def test_skill_rollback_restores_version_content(adapter, tmp_path, monkey
             },
         )
         assert response.status == 200
+        skill_id = (await response.json())["name"]
 
         response = await client.put(
-            "/api/skills/daily-rollback-contract",
+            f"/api/skills/{skill_id}",
             headers=_headers(adapter, "admin"),
             json={
                 "description": "生成日报 v2。",
@@ -1129,7 +1130,7 @@ async def test_skill_rollback_restores_version_content(adapter, tmp_path, monkey
         assert response.status == 200
 
         response = await client.get(
-            "/api/skills/daily-rollback-contract/versions",
+            f"/api/skills/{skill_id}/versions",
             headers=_headers(adapter, "admin"),
         )
         assert response.status == 200
@@ -1155,7 +1156,7 @@ async def test_skill_rollback_restores_version_content(adapter, tmp_path, monkey
         ]
 
         response = await client.post(
-            "/api/skills/daily-rollback-contract/rollback",
+            f"/api/skills/{skill_id}/rollback",
             headers=_headers(adapter, "admin"),
             json={"version": "1.0.0"},
         )
@@ -1164,7 +1165,8 @@ async def test_skill_rollback_restores_version_content(adapter, tmp_path, monkey
         response = await client.get("/api/skills", headers=_headers(adapter, "admin"))
         assert response.status == 200
         skills = (await response.json())["data"]
-        skill = next(item for item in skills if item["name"] == "daily-rollback-contract")
+        skill = next(item for item in skills if item["name"] == skill_id)
+        assert skill["display_name"] == "daily-rollback-contract"
         assert skill["version"] == "1.0.0"
         assert skill["description"] == "生成日报 v1。"
         assert skill["content"] == "# v1\n只输出第一版日报。"
@@ -1173,3 +1175,98 @@ async def test_skill_rollback_restores_version_content(adapter, tmp_path, monkey
             "profile_id": "plant_ops",
             "tables": [{"database": "tl_plant_ops", "schema": "", "table": "daily_report"}],
         }]
+
+
+@pytest.mark.asyncio
+async def test_skill_display_name_is_mutable_unique_and_updates_history(adapter, tmp_path, monkeypatch):
+    skills_dir = tmp_path / "skills"
+    hermes_home = tmp_path / ".hermes"
+    conversations_dir = hermes_home / "web_conversations"
+    conversations_dir.mkdir(parents=True)
+    publish_path = hermes_home / "web_publish_logs.json"
+    monkeypatch.setenv("HERMES_WEB_ADMINS", "admin")
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    import tools.skills_tool as skills_tool
+
+    monkeypatch.setattr(skills_tool, "SKILLS_DIR", skills_dir)
+    app = _make_app(adapter)
+    async with TestClient(TestServer(app)) as client:
+        response = await client.post(
+            "/api/skills",
+            headers=_headers(adapter, "admin"),
+            json={
+                "display_name": "  My   Skill  ",
+                "description": "Test display names.",
+                "category": "效率提升",
+                "version": "1.0.0",
+                "content": "# Test\nKeep the internal ID stable.",
+            },
+        )
+        assert response.status == 200
+        created = await response.json()
+        skill_id = created["name"]
+        assert skill_id.startswith("skill-")
+        assert created["display_name"] == "My Skill"
+
+        duplicate = await client.post(
+            "/api/skills",
+            headers=_headers(adapter, "admin"),
+            json={
+                "display_name": "my skill",
+                "description": "Duplicate.",
+                "content": "# Duplicate",
+            },
+        )
+        assert duplicate.status == 409
+        assert (await duplicate.json())["error"]["code"] == "display_name_exists"
+
+        conversation_path = conversations_dir / "u1001.json"
+        conversation_path.write_text(
+            json.dumps([{
+                "conversation": {
+                    "skills": [skill_id],
+                    "skillObjects": [{"name": skill_id, "description": "Test display names."}],
+                },
+            }]),
+            encoding="utf-8",
+        )
+        publish_path.write_text(
+            json.dumps([
+                {"title": "技能已新建", "detail": f"{skill_id} v1.0.0", "time": "2026-08-06"},
+                {
+                    "title": "技能已发布新版本",
+                    "detail": "My Skill v1.0.0",
+                    "time": "2026-08-06",
+                    "resource_type": "skill",
+                    "resource_id": skill_id,
+                    "display_name": "My Skill",
+                },
+            ], ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        renamed = await client.put(
+            f"/api/skills/{skill_id}",
+            headers=_headers(adapter, "admin"),
+            json={
+                "display_name": "生产日报（华东）",
+                "description": "Test display names.",
+                "category": "效率提升",
+                "version": "1.0.0",
+                "content": "# Test\nKeep the internal ID stable.",
+            },
+        )
+        assert renamed.status == 200
+
+        listed = await client.get("/api/skills", headers=_headers(adapter, "admin"))
+        skill = next(item for item in (await listed.json())["data"] if item["name"] == skill_id)
+        assert skill["display_name"] == "生产日报(华东)"
+        assert skill["version_count"] == 1
+
+    stored_conversation = json.loads(conversation_path.read_text(encoding="utf-8"))
+    assert stored_conversation[0]["conversation"]["skillObjects"][0]["displayName"] == "生产日报(华东)"
+    logs = json.loads(publish_path.read_text(encoding="utf-8"))
+    assert logs[0]["detail"] == "生产日报(华东) v1.0.0"
+    assert logs[1]["detail"] == "生产日报(华东) v1.0.0"
+    assert logs[1]["display_name"] == "生产日报(华东)"

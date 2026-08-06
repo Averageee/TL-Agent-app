@@ -45,6 +45,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -867,6 +868,7 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         self._session_db: Optional[Any] = None  # Lazy-init SessionDB for session continuity
         self._web_auth_lock = threading.Lock()
         self._web_user_skills_lock = threading.Lock()
+        self._web_skill_lock = threading.RLock()
         self._conversation_share_lock = threading.RLock()
 
     @staticmethod
@@ -1451,7 +1453,7 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
             skills = _sort_skills(_find_all_skills(skip_disabled=False))
             # 网页技能的 SKILL.md 始终代表当前生效快照；只把该版本暴露给前台，
             # 历史快照仅管理员版本接口可见，普通用户无法选择旧版。
-            web_versions = {}
+            web_metadata = {}
             from tools.skills_tool import SKILLS_DIR, _parse_frontmatter
             from agent.skill_utils import iter_skill_index_files
             if SKILLS_DIR.exists():
@@ -1461,14 +1463,19 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
                         meta = fm.get("metadata") or {}
                         hermes_meta = (meta.get("hermes") or {}) if isinstance(meta, dict) else {}
                         if hermes_meta.get("web_managed"):
-                            web_versions[str(fm.get("name") or skill_md.parent.name)] = str(fm.get("version") or "1.0.0")
+                            internal_name = str(fm.get("name") or skill_md.parent.name)
+                            web_metadata[internal_name] = {
+                                "version": str(fm.get("version") or "1.0.0"),
+                                "display_name": self._skill_display_name(fm, skill_md.parent.name),
+                            }
                     except Exception as exc:
                         logger.debug("Skipping web skill version at %s: %s", skill_md, exc)
                         continue
             for skill in skills:
-                version = web_versions.get(str(skill.get("name") or ""))
-                if version:
-                    skill["version"] = version
+                metadata = web_metadata.get(str(skill.get("name") or ""))
+                if metadata:
+                    skill.update(metadata)
+                    skill["source"] = "web_managed"
             workflow_result = (
                 await self._run_business_system_action(user, {"action": "list_workflows"})
                 if user else {"success": True, "workflows": []}
@@ -2299,7 +2306,17 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         time_label = str(item.get("time") or "").strip()[:32]
         if not title:
             return None
-        return {"title": title, "detail": detail, "time": time_label}
+        normalized = {"title": title, "detail": detail, "time": time_label}
+        resource_type = str(item.get("resource_type") or "").strip()[:32]
+        resource_id = str(item.get("resource_id") or "").strip()[:128]
+        display_name = str(item.get("display_name") or "").strip()[:80]
+        if resource_type and resource_id:
+            normalized.update({
+                "resource_type": resource_type,
+                "resource_id": resource_id,
+                "display_name": display_name,
+            })
+        return normalized
 
     def _read_publish_logs(self) -> List[Dict[str, str]]:
         path = self._web_publish_logs_path()
@@ -4822,14 +4839,23 @@ LIMIT 10001
             and "/opt/db-mcp-server/server" in args
         )
         transport = "url" if cfg.get("url") else ("stdio" if cfg.get("command") else "?")
-        managed_by = "database_profile" if is_database_profile else ("web_url" if transport == "url" else "operations")
+        managed_by = (
+            "database_profile" if is_database_profile
+            else "web_command" if cfg.get("web_managed_command")
+            else "web_url" if transport == "url"
+            else "operations"
+        )
+        status = "未启用" if cfg.get("enabled", True) is False else (
+            "加载失败" if cfg.get("load_error") else "已加载"
+        )
         result = {
             "name": name,
             "url": cfg.get("url") or "",
             "transport": transport,
             "enabled": cfg.get("enabled", True) is not False,
             "managed_by": managed_by,
-            "deletable": managed_by == "web_url",
+            "deletable": managed_by in {"web_url", "web_command"},
+            "status": status,
             # Do not expose command/args or credentials to the browser.
             "tools": [str(tool) for tool in included_tools],
             "toolCount": len(included_tools),
@@ -4840,7 +4866,313 @@ LIMIT 10001
             result["supported_database_types"] = [
                 "mysql", "postgresql", "timescaledb", "oracle", "sqlite",
             ]
+        elif managed_by == "web_command":
+            result.update({
+                "command_summary": str(cfg.get("command_summary") or ""),
+                "resolved_package": str(cfg.get("resolved_package") or ""),
+                "env_keys": [str(key) for key in (cfg.get("env_keys") or [])],
+                "file_grants": cfg.get("file_grants") if isinstance(cfg.get("file_grants"), list) else [],
+            })
         return result
+
+    def _verify_admin_reauth(self, employee_id: str, password: Any):
+        user = next(
+            (item for item in self._load_web_users() if item.get("employee_id") == employee_id),
+            None,
+        )
+        if user is None or not user.get("password_hash") or not self._verify_web_password(
+            str(password or ""), str(user.get("password_hash") or ""),
+        ):
+            return web.json_response(
+                _openai_error("管理员密码验证失败", code="admin_reauth_failed"), status=403,
+            )
+        return None
+
+    def _mcp_binding_references(self, name: str) -> List[Dict[str, str]]:
+        references: List[Dict[str, str]] = []
+        try:
+            catalog = json.loads(self._web_catalog_path().read_text(encoding="utf-8"))
+            experts = catalog.get("experts") if isinstance(catalog, dict) else []
+            for expert in experts if isinstance(experts, list) else []:
+                if isinstance(expert, dict) and name in (expert.get("toolsets") or []):
+                    references.append({
+                        "type": "expert",
+                        "name": str(expert.get("name") or expert.get("id") or "未命名专家"),
+                    })
+        except (OSError, json.JSONDecodeError, TypeError):
+            pass
+        try:
+            from agent.skill_utils import iter_skill_index_files
+            from tools.skills_tool import SKILLS_DIR, _parse_frontmatter
+
+            if SKILLS_DIR.exists():
+                for skill_md in iter_skill_index_files(SKILLS_DIR, "SKILL.md"):
+                    try:
+                        fm, _body = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
+                        toolsets, _bindings = self._skill_runtime_metadata(fm)
+                    except Exception:
+                        continue
+                    if name in toolsets:
+                        references.append({
+                            "type": "skill",
+                            "name": str(fm.get("name") or skill_md.parent.name),
+                        })
+        except (ImportError, OSError):
+            logger.warning("[api_server] failed to inspect MCP skill references", exc_info=True)
+        return references
+
+    async def _handle_get_mcp_references(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        _user, admin_err = self._require_admin(request)
+        if admin_err is not None:
+            return admin_err
+        name = str(request.match_info.get("name") or "").strip()
+        if not re.match(r"^[A-Za-z0-9_-]{1,48}$", name):
+            return web.json_response(_openai_error("invalid name", code="invalid_name"), status=400)
+        return web.json_response({"object": "list", "data": self._mcp_binding_references(name)})
+
+    async def _handle_preview_command_mcps(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        _user, admin_err = self._require_admin(request)
+        if admin_err is not None:
+            return admin_err
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+        try:
+            from gateway.mcp_command_management import prepare_batch, public_preview
+            from hermes_cli.config import read_raw_config
+
+            servers = (read_raw_config() or {}).get("mcp_servers") or {}
+            items, errors = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: prepare_batch(body.get("config"), existing_servers=servers),
+            )
+            return web.json_response({
+                "object": "preview",
+                "data": [public_preview(item) for item in items],
+                "errors": errors,
+            })
+        except Exception as exc:
+            from gateway.mcp_command_management import CommandMcpError
+
+            if isinstance(exc, CommandMcpError):
+                return web.json_response(_openai_error(str(exc), code=exc.code), status=400)
+            logger.exception("[api_server] command MCP preview failed")
+            return web.json_response(_openai_error("命令 MCP 预览失败", code="preview_failed"), status=500)
+
+    async def _handle_import_command_mcps(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        user, admin_err = self._require_admin(request)
+        if admin_err is not None:
+            return admin_err
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+        reauth_err = self._verify_admin_reauth(user, body.get("password"))
+        if reauth_err is not None:
+            return reauth_err
+        confirmations = body.get("confirmations")
+        if not isinstance(confirmations, dict):
+            return web.json_response(
+                _openai_error("缺少逐项确认", code="confirmation_required"), status=400,
+            )
+
+        from gateway.mcp_command_management import (
+            CommandMcpError,
+            CommandMcpStore,
+            prepare_batch,
+        )
+        from hermes_cli.config import read_raw_config, save_config
+        from tools.mcp_tool import connect_mcp_server, disconnect_mcp_server
+
+        loop = asyncio.get_running_loop()
+        try:
+            initial_cfg = read_raw_config() or {}
+            initial_servers = initial_cfg.get("mcp_servers") or {}
+            items, parse_errors = await loop.run_in_executor(
+                None,
+                lambda: prepare_batch(body.get("config"), existing_servers=initial_servers),
+            )
+        except CommandMcpError as exc:
+            return web.json_response(_openai_error(str(exc), code=exc.code), status=400)
+
+        results: List[Dict[str, Any]] = [
+            {**item, "ok": False} for item in parse_errors
+        ]
+        store = CommandMcpStore()
+        for item in items:
+            name = item["name"]
+            confirmation = confirmations.get(name)
+            if not isinstance(confirmation, dict):
+                results.append({"name": name, "ok": False, "code": "confirmation_required", "message": "缺少该 MCP 的确认"})
+                continue
+            if (
+                confirmation.get("typed_name") != name
+                or confirmation.get("fingerprint") != item.get("fingerprint")
+                or confirmation.get("accept_risk") is not True
+            ):
+                results.append({"name": name, "ok": False, "code": "confirmation_mismatch", "message": "名称、风险确认或预览指纹不匹配"})
+                continue
+            if item.get("blocked_reason"):
+                results.append({"name": name, "ok": False, "code": "managed_mcp_server", "message": item["blocked_reason"]})
+                continue
+
+            staged = None
+            backup = None
+            old_cfg = None
+            try:
+                requested_grants = confirmation.get("file_grants")
+                if (
+                    isinstance(requested_grants, list)
+                    and any(isinstance(grant, dict) and grant.get("mode") == "rw" for grant in requested_grants)
+                    and confirmation.get("accept_write_risk") is not True
+                ):
+                    raise CommandMcpError("读写授权需要额外确认", "write_confirmation_required")
+                staged = await loop.run_in_executor(
+                    None, lambda: store.stage(item, requested_grants),
+                )
+                probe_name = f"probe-{uuid.uuid4().hex[:12]}"
+                probe_config = staged.runtime_config()
+                probe_tools = await loop.run_in_executor(
+                    None, lambda: connect_mcp_server(probe_name, probe_config),
+                )
+                await loop.run_in_executor(None, disconnect_mcp_server, probe_name)
+
+                current_cfg = read_raw_config() or {}
+                current_servers = dict(current_cfg.get("mcp_servers") or {})
+                current = current_servers.get(name)
+                if current is not None and not (
+                    isinstance(current, dict)
+                    and (current.get("web_managed_command") or current.get("url"))
+                ):
+                    raise CommandMcpError("同名 MCP 已由其他模块管理", "managed_mcp_server")
+                old_cfg = current_cfg
+                promoted_config, backup = await loop.run_in_executor(None, store.promote, staged)
+                new_cfg = dict(current_cfg)
+                new_servers = dict(current_servers)
+                new_servers[name] = promoted_config
+                new_cfg["mcp_servers"] = new_servers
+                save_config(new_cfg)
+                await loop.run_in_executor(None, disconnect_mcp_server, name)
+                target_tools = await loop.run_in_executor(
+                    None, lambda: connect_mcp_server(name, promoted_config),
+                )
+                await loop.run_in_executor(None, store.finish, backup)
+                results.append({
+                    "name": name,
+                    "ok": True,
+                    "operation": item["operation"],
+                    "tools_total": len(target_tools or probe_tools),
+                })
+                logger.info("[api_server] command MCP '%s' %s by %s", name, item["operation"], user)
+            except Exception as exc:
+                logger.warning("[api_server] command MCP '%s' import rejected: %s", name, exc)
+                try:
+                    await loop.run_in_executor(None, disconnect_mcp_server, name)
+                    if backup is not None:
+                        await loop.run_in_executor(None, store.rollback, name, backup)
+                    elif staged is not None:
+                        await loop.run_in_executor(None, store.discard, staged)
+                    if old_cfg is not None:
+                        save_config(old_cfg)
+                        old_server = (old_cfg.get("mcp_servers") or {}).get(name)
+                        if isinstance(old_server, dict):
+                            await loop.run_in_executor(
+                                None, lambda: connect_mcp_server(name, old_server),
+                            )
+                except Exception:
+                    logger.exception("[api_server] command MCP '%s' rollback failed", name)
+                code = exc.code if isinstance(exc, CommandMcpError) else "mcp_connect_failed"
+                results.append({"name": name, "ok": False, "code": code, "message": str(exc)[:500]})
+        return web.json_response({"object": "batch_result", "data": results})
+
+    async def _handle_list_command_mcp_access(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        _user, admin_err = self._require_admin(request)
+        if admin_err is not None:
+            return admin_err
+        from gateway.mcp_command_management import CommandMcpStore
+        from hermes_cli.config import load_config
+
+        servers = (load_config() or {}).get("mcp_servers") or {}
+        data = [
+            item for item in CommandMcpStore().read_pending()
+            if isinstance(servers.get(item.get("name")), dict)
+            and servers[item["name"]].get("web_managed_command")
+        ]
+        return web.json_response({"object": "list", "data": data})
+
+    async def _handle_grant_command_mcp_access(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        user, admin_err = self._require_admin(request)
+        if admin_err is not None:
+            return admin_err
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+        reauth_err = self._verify_admin_reauth(user, body.get("password"))
+        if reauth_err is not None:
+            return reauth_err
+        name = str(request.match_info.get("name") or "").strip()
+        path = str(body.get("path") or "").strip()
+        mode = str(body.get("mode") or "ro").strip().lower()
+        if body.get("typed_name") != name or body.get("accept_risk") is not True:
+            return web.json_response(_openai_error("名称或风险确认不匹配", code="confirmation_mismatch"), status=400)
+        if mode == "rw" and body.get("accept_write_risk") is not True:
+            return web.json_response(_openai_error("读写授权需要额外确认", code="write_confirmation_required"), status=400)
+
+        from gateway.mcp_command_management import CommandMcpError, CommandMcpStore, validate_grants
+        from hermes_cli.config import read_raw_config, save_config
+        from tools.mcp_tool import connect_mcp_server, disconnect_mcp_server
+
+        store = CommandMcpStore()
+        if not any(item.get("name") == name and item.get("path") == path for item in store.read_pending()):
+            return web.json_response(_openai_error("没有对应的待授权请求", code="access_request_not_found"), status=404)
+        old_cfg = read_raw_config() or {}
+        old_server = (old_cfg.get("mcp_servers") or {}).get(name)
+        if not isinstance(old_server, dict) or not old_server.get("web_managed_command"):
+            return web.json_response(_openai_error("命令 MCP 不存在", code="not_found"), status=404)
+        try:
+            grants = validate_grants([*(old_server.get("file_grants") or []), {"path": path, "mode": mode}])
+            old_spec = store.set_grants(name, grants)
+            new_server = dict(old_server)
+            new_server["file_grants"] = grants
+            new_cfg = dict(old_cfg)
+            new_servers = dict(old_cfg.get("mcp_servers") or {})
+            new_servers[name] = new_server
+            new_cfg["mcp_servers"] = new_servers
+            save_config(new_cfg)
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, disconnect_mcp_server, name)
+            tools = await loop.run_in_executor(None, lambda: connect_mcp_server(name, new_server))
+            store.clear_pending(name, path)
+        except Exception as exc:
+            logger.warning("[api_server] command MCP '%s' file grant rejected: %s", name, exc)
+            try:
+                if "old_spec" in locals():
+                    store.restore_spec(name, old_spec)
+                save_config(old_cfg)
+                await asyncio.get_running_loop().run_in_executor(None, disconnect_mcp_server, name)
+                await asyncio.get_running_loop().run_in_executor(
+                    None, lambda: connect_mcp_server(name, old_server),
+                )
+            except Exception:
+                logger.exception("[api_server] command MCP '%s' file grant rollback failed", name)
+            code = exc.code if isinstance(exc, CommandMcpError) else "mcp_connect_failed"
+            return web.json_response(_openai_error(str(exc), code=code), status=502)
+        logger.info("[api_server] command MCP '%s' granted %s access by %s", name, mode, user)
+        return web.json_response({"object": "saved", "name": name, "file_grants": grants, "tools_total": len(tools)})
 
     @staticmethod
     def _configured_database_profiles() -> List[Dict[str, Any]]:
@@ -4998,6 +5330,28 @@ LIMIT 10001
                     ),
                     status=409,
                 )
+            references = self._mcp_binding_references(name)
+            if references:
+                return web.json_response({
+                    "error": {
+                        "message": "该 MCP 仍被专家或技能引用，请先解绑",
+                        "type": "invalid_request_error",
+                        "code": "mcp_in_use",
+                        "references": references,
+                    }
+                }, status=409)
+            is_command = bool(target.get("web_managed_command"))
+            if is_command:
+                body, body_err = await self._read_json_body(request)
+                if body_err:
+                    return body_err
+                reauth_err = self._verify_admin_reauth(user, body.get("password"))
+                if reauth_err is not None:
+                    return reauth_err
+                if body.get("typed_name") != name or body.get("accept_risk") is not True:
+                    return web.json_response(
+                        _openai_error("名称或风险确认不匹配", code="confirmation_mismatch"), status=400,
+                    )
             servers.pop(name, None)
             cfg["mcp_servers"] = servers
             save_config(cfg)
@@ -5008,6 +5362,12 @@ LIMIT 10001
             await asyncio.get_running_loop().run_in_executor(None, disconnect_mcp_server, name)
         except Exception:
             logger.warning("[api_server] disconnect MCP %s after delete failed", name, exc_info=True)
+        if is_command:
+            try:
+                from gateway.mcp_command_management import CommandMcpStore
+                await asyncio.get_running_loop().run_in_executor(None, CommandMcpStore().remove, name)
+            except Exception:
+                logger.exception("[api_server] remove command MCP '%s' files failed", name)
         logger.info("[api_server] MCP '%s' deleted by %s", name, user)
         return web.json_response({"object": "deleted", "name": name})
 
@@ -5997,6 +6357,177 @@ LIMIT 10001
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _normalize_skill_display_name(value: Any) -> str:
+        normalized = unicodedata.normalize("NFKC", str(value or ""))
+        return re.sub(r"\s+", " ", normalized).strip()
+
+    @classmethod
+    def _validate_skill_display_name(cls, value: Any) -> tuple[str, Optional[str]]:
+        raw = str(value or "")
+        if any(ch in "\r\n\t" or unicodedata.category(ch).startswith("C") for ch in raw):
+            return "", "技能名称不能包含换行、制表符或控制字符"
+        name = cls._normalize_skill_display_name(raw)
+        if not 1 <= len(name) <= 40:
+            return name, "技能名称长度必须为 1-40 个字符"
+
+        allowed_punctuation = set(" ()（）-–—")
+        for ch in name:
+            codepoint = ord(ch)
+            is_cjk = (
+                0x3400 <= codepoint <= 0x4DBF
+                or 0x4E00 <= codepoint <= 0x9FFF
+                or 0x20000 <= codepoint <= 0x2EBEF
+                or 0x30000 <= codepoint <= 0x323AF
+            )
+            if ch in allowed_punctuation or ch.isascii() and ch.isalnum() or is_cjk:
+                continue
+            return name, "技能名称仅支持中英文、数字、空格、括号和常用连字符"
+        return name, None
+
+    @classmethod
+    def _skill_display_name_key(cls, value: Any) -> str:
+        return cls._normalize_skill_display_name(value).casefold()
+
+    @staticmethod
+    def _skill_display_name(fm: dict, fallback: str) -> str:
+        meta = fm.get("metadata") or {}
+        hermes_meta = (meta.get("hermes") or {}) if isinstance(meta, dict) else {}
+        return str(hermes_meta.get("display_name") or fm.get("name") or fallback).strip()
+
+    def _skill_display_name_conflict(self, display_name: str, *, exclude_name: str = "") -> Optional[str]:
+        from tools.skills_tool import _find_all_skills
+
+        target_key = self._skill_display_name_key(display_name)
+        for skill in _find_all_skills(skip_disabled=True):
+            internal_name = str(skill.get("name") or "").strip()
+            if not internal_name or internal_name == exclude_name:
+                continue
+            visible_name = str(skill.get("display_name") or internal_name).strip()
+            found = self._find_web_managed_skill(internal_name)
+            if found is not None:
+                skill_md, fm, _body = found
+                visible_name = self._skill_display_name(fm, skill_md.parent.name)
+            if self._skill_display_name_key(visible_name) == target_key:
+                return visible_name
+        return None
+
+    def _new_web_skill_id(self) -> str:
+        from tools.skills_tool import _find_all_skills
+
+        existing = {str(skill.get("name") or "") for skill in _find_all_skills(skip_disabled=False)}
+        while True:
+            candidate = f"skill-{uuid.uuid4().hex[:12]}"
+            if candidate not in existing and self._find_web_managed_skill(candidate) is None:
+                return candidate
+
+    @staticmethod
+    def _write_text_transaction(updates: Dict[Path, str]) -> None:
+        """Stage all text files, then replace them with rollback on any failure."""
+        token = uuid.uuid4().hex
+        backups: Dict[Path, Optional[str]] = {}
+        staged: Dict[Path, Path] = {}
+        replaced: List[Path] = []
+        try:
+            for path, content in updates.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                backups[path] = path.read_text(encoding="utf-8") if path.exists() else None
+                tmp = path.with_name(f".{path.name}.{token}.tmp")
+                tmp.write_text(content, encoding="utf-8")
+                staged[path] = tmp
+            for path, tmp in staged.items():
+                tmp.replace(path)
+                replaced.append(path)
+        except Exception:
+            for path in reversed(replaced):
+                backup = backups[path]
+                if backup is None:
+                    path.unlink(missing_ok=True)
+                    continue
+                restore = path.with_name(f".{path.name}.{token}.restore")
+                restore.write_text(backup, encoding="utf-8")
+                restore.replace(path)
+            raise
+        finally:
+            for tmp in staged.values():
+                tmp.unlink(missing_ok=True)
+
+    @staticmethod
+    def _rewrite_legacy_skill_log_detail(detail: str, candidates: List[str], display_name: str) -> str:
+        for candidate in candidates:
+            if not candidate:
+                continue
+            if detail == candidate:
+                return display_name
+            suffix = detail[len(candidate):] if detail.startswith(candidate) else ""
+            if suffix and re.fullmatch(r" (?:v[^\s]+|→ v[^\s]+)", suffix):
+                return f"{display_name}{suffix}"
+        return detail
+
+    def _skill_reference_updates(
+        self,
+        internal_name: str,
+        old_display_name: str,
+        new_display_name: str,
+    ) -> Dict[Path, str]:
+        from hermes_cli.config import get_hermes_home
+
+        updates: Dict[Path, str] = {}
+        conversations_dir = get_hermes_home() / "web_conversations"
+        if conversations_dir.exists():
+            for path in conversations_dir.glob("*.json"):
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                changed = False
+
+                def _rewrite_skill_objects(node: Any) -> None:
+                    nonlocal changed
+                    if isinstance(node, dict):
+                        skill_objects = node.get("skillObjects")
+                        if isinstance(skill_objects, list):
+                            for skill in skill_objects:
+                                if isinstance(skill, dict) and str(skill.get("name") or "") == internal_name:
+                                    if skill.get("displayName") != new_display_name:
+                                        skill["displayName"] = new_display_name
+                                        changed = True
+                        for value in node.values():
+                            _rewrite_skill_objects(value)
+                    elif isinstance(node, list):
+                        for value in node:
+                            _rewrite_skill_objects(value)
+
+                _rewrite_skill_objects(loaded)
+                if changed:
+                    updates[path] = json.dumps(loaded, ensure_ascii=False)
+
+        publish_path = self._web_publish_logs_path()
+        if publish_path.exists():
+            loaded = json.loads(publish_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, list):
+                raise ValueError("publish log store must contain a list")
+            logs = [log for log in (self._normalize_publish_log(item) for item in loaded) if log][:100]
+            changed = False
+            for log in logs:
+                structured_match = (
+                    log.get("resource_type") == "skill"
+                    and log.get("resource_id") == internal_name
+                )
+                old_detail = str(log.get("detail") or "")
+                new_detail = self._rewrite_legacy_skill_log_detail(
+                    old_detail,
+                    [old_display_name, internal_name],
+                    new_display_name,
+                )
+                if structured_match:
+                    if log.get("display_name") != new_display_name:
+                        log["display_name"] = new_display_name
+                        changed = True
+                if (structured_match or "resource_type" not in log) and new_detail != old_detail:
+                    log["detail"] = new_detail
+                    changed = True
+            if changed:
+                updates[publish_path] = json.dumps(logs, ensure_ascii=False)
+        return updates
+
+    @staticmethod
     def _validate_skill_name(name: str) -> Optional[str]:
         if not re.match(r"^[A-Za-z0-9_-]{1,64}$", name or ""):
             return "技能名仅限 [A-Za-z0-9_-]、≤64"
@@ -6028,6 +6559,7 @@ LIMIT 10001
         toolsets: Optional[List[str]] = None,
         database_bindings: Optional[List[str]] = None,
         database_scopes: Optional[List[Dict[str, Any]]] = None,
+        display_name: str = "",
     ) -> str:
         import yaml
         hermes_meta = {
@@ -6036,6 +6568,7 @@ LIMIT 10001
             "required_toolsets": list(toolsets or []),
             "database_bindings": list(database_bindings or []),
             "database_scopes": list(database_scopes or []),
+            "display_name": display_name or name,
         }
         fm = {
             "name": name,
@@ -6213,6 +6746,7 @@ LIMIT 10001
                 toolsets, database_bindings = self._skill_runtime_metadata(fm)
                 data.append({
                     "name": fm.get("name", skill_md.parent.name),
+                    "display_name": self._skill_display_name(fm, skill_md.parent.name),
                     "description": fm.get("description", ""),
                     "category": hermes_meta.get("category", "") or "",
                     "version": str(fm.get("version", "") or ""),
@@ -6222,7 +6756,7 @@ LIMIT 10001
                     "database_bindings": database_bindings,
                     "database_scopes": self._skill_database_scopes(fm),
                 })
-        data.sort(key=lambda s: (s.get("category") or "", s.get("name") or ""))
+        data.sort(key=lambda s: (s.get("category") or "", s.get("display_name") or s.get("name") or ""))
         return web.json_response({"object": "list", "data": data})
 
     async def _handle_create_web_skill(self, request: "web.Request") -> "web.Response":
@@ -6236,7 +6770,9 @@ LIMIT 10001
         body, err = await self._read_json_body(request)
         if err:
             return err
-        name = str(body.get("name") or "").strip()
+        display_name, display_name_err = self._validate_skill_display_name(
+            body.get("display_name") if "display_name" in body else body.get("name")
+        )
         description = str(body.get("description") or "").strip()
         category = str(body.get("category") or "").strip()
         version = str(body.get("version") or "").strip()
@@ -6245,9 +6781,8 @@ LIMIT 10001
         toolsets = self._normalize_skill_resource_names(body.get("toolsets"))
         database_bindings = self._normalize_skill_resource_names(body.get("database_bindings"))
         database_scopes = self._normalize_skill_database_scopes(body.get("database_scopes"))
-        name_err = self._validate_skill_name(name)
-        if name_err:
-            return web.json_response(_openai_error(name_err, code="invalid_name"), status=400)
+        if display_name_err:
+            return web.json_response(_openai_error(display_name_err, code="invalid_display_name"), status=400)
         cat_err = self._validate_skill_category(category)
         if cat_err:
             return web.json_response(_openai_error(cat_err, code="invalid_category"), status=400)
@@ -6259,27 +6794,25 @@ LIMIT 10001
             return web.json_response(_openai_error("description 必填", code="invalid_body"), status=400)
         if len(content.encode("utf-8")) > 200_000:
             return web.json_response(_openai_error("content 过大(>200KB)", code="too_large"), status=413)
-        from tools.skills_tool import SKILLS_DIR, _find_all_skills
-        existing = {s["name"] for s in _find_all_skills(skip_disabled=True)}
-        if name in existing or self._find_web_managed_skill(name) is not None:
-            return web.json_response(_openai_error(f"已存在同名技能: {name}", code="exists"), status=409)
-        target_dir = (SKILLS_DIR / category / name) if category else (SKILLS_DIR / name)
-        try:
-            root = SKILLS_DIR.resolve()
-            resolved = target_dir.resolve()
-            resolved.relative_to(root)  # 解析后必须仍在 skills 根内
-            if resolved == root:
-                raise ValueError("refuse skills root")
-        except Exception:
-            return web.json_response(_openai_error("非法路径", code="invalid_path"), status=400)
-        try:
-            target_dir.mkdir(parents=True, exist_ok=True)
-            skill_md = target_dir / "SKILL.md"
-            md = self._build_skill_md(
-                name, description, version, category, content, toolsets, database_bindings, database_scopes,
-            )
-            self._write_skill_md(skill_md, md)
-            self._write_skill_versions(skill_md, {
+        from tools.skills_tool import SKILLS_DIR
+        with self._web_skill_lock:
+            conflict = self._skill_display_name_conflict(display_name)
+            if conflict is not None:
+                return web.json_response(
+                    _openai_error(f"技能名称“{display_name}”已存在，请更换", code="display_name_exists"),
+                    status=409,
+                )
+            name = self._new_web_skill_id()
+            target_dir = (SKILLS_DIR / category / name) if category else (SKILLS_DIR / name)
+            try:
+                root = SKILLS_DIR.resolve()
+                resolved = target_dir.resolve()
+                resolved.relative_to(root)  # 解析后必须仍在 skills 根内
+                if resolved == root:
+                    raise ValueError("refuse skills root")
+            except Exception:
+                return web.json_response(_openai_error("非法路径", code="invalid_path"), status=400)
+            history = {
                 "schema_version": 1,
                 "active_version": version,
                 "versions": [{
@@ -6292,12 +6825,32 @@ LIMIT 10001
                     "created_at": datetime.now(timezone.utc).isoformat(),
                     "created_by": user,
                 }],
-            })
-        except Exception as exc:
-            logger.exception("[api_server] create web skill %s failed", name)
-            return web.json_response(_openai_error(f"写技能失败: {exc}"), status=500)
+            }
+            try:
+                target_dir.mkdir(parents=True, exist_ok=False)
+                skill_md = target_dir / "SKILL.md"
+                md = self._build_skill_md(
+                    name,
+                    description,
+                    version,
+                    category,
+                    content,
+                    toolsets,
+                    database_bindings,
+                    database_scopes,
+                    display_name,
+                )
+                self._write_text_transaction({
+                    skill_md: md,
+                    self._skill_versions_path(skill_md): json.dumps(history, ensure_ascii=False, indent=2),
+                })
+            except Exception as exc:
+                import shutil
+                shutil.rmtree(target_dir, ignore_errors=True)
+                logger.exception("[api_server] create web skill %s failed", name)
+                return web.json_response(_openai_error(f"写技能失败: {exc}"), status=500)
         logger.info("[api_server] web skill '%s' created by %s", name, user)
-        return web.json_response({"object": "saved", "name": name})
+        return web.json_response({"object": "saved", "name": name, "display_name": display_name})
 
     async def _handle_update_web_skill(self, request: "web.Request") -> "web.Response":
         """PUT /api/skills/{name} — 编辑网页建技能(仅管理员;只认 web_managed)。"""
@@ -6347,6 +6900,15 @@ LIMIT 10001
         old_meta = old_fm.get("metadata") or {}
         old_hermes = (old_meta.get("hermes") or {}) if isinstance(old_meta, dict) else {}
         old_category = old_hermes.get("category", "") or ""
+        old_display_name = self._skill_display_name(old_fm, name)
+        if "display_name" in body:
+            new_display_name, display_name_err = self._validate_skill_display_name(body.get("display_name"))
+            if display_name_err:
+                return web.json_response(
+                    _openai_error(display_name_err, code="invalid_display_name"), status=400,
+                )
+        else:
+            new_display_name = old_display_name
         # 可选改分类:body 含 category 且与原不同 → 校验并移动技能目录(供迁移 / 级联改名用)。
         if "category" in body:
             new_category = str(body.get("category") or "").strip()
@@ -6384,39 +6946,83 @@ LIMIT 10001
             })
         history["active_version"] = version
         md = self._build_skill_md(
-            name, description, version, new_category, content, toolsets, database_bindings, database_scopes,
+            name,
+            description,
+            version,
+            new_category,
+            content,
+            toolsets,
+            database_bindings,
+            database_scopes,
+            new_display_name,
         )
-        if new_category == old_category:
+        with self._web_skill_lock:
+            conflict = self._skill_display_name_conflict(new_display_name, exclude_name=name)
+            if conflict is not None:
+                return web.json_response(
+                    _openai_error(f"技能名称“{new_display_name}”已存在，请更换", code="display_name_exists"),
+                    status=409,
+                )
             try:
-                self._write_skill_md(skill_md, md)
-                self._write_skill_versions(skill_md, history)
-            except Exception as exc:
-                return web.json_response(_openai_error(f"写技能失败: {exc}"), status=500)
-        else:
+                reference_updates = (
+                    self._skill_reference_updates(name, old_display_name, new_display_name)
+                    if self._skill_display_name_key(new_display_name) != self._skill_display_name_key(old_display_name)
+                    or new_display_name != old_display_name
+                    else {}
+                )
+            except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                logger.warning("[api_server] prepare skill rename %s failed: %s", name, exc)
+                return web.json_response(_openai_error(f"技能名称迁移失败: {exc}"), status=500)
+
             old_dir = skill_md.parent
             new_dir = (SKILLS_DIR / new_category / name) if new_category else (SKILLS_DIR / name)
+            moved = new_dir.resolve() != old_dir.resolve()
+            if moved:
+                try:
+                    root = SKILLS_DIR.resolve()
+                    resolved = new_dir.resolve()
+                    resolved.relative_to(root)
+                    if resolved == root:
+                        raise ValueError("refuse skills root")
+                except Exception:
+                    return web.json_response(_openai_error("非法路径", code="invalid_path"), status=400)
+                if new_dir.exists():
+                    return web.json_response(_openai_error(f"目标分类下已存在同名技能: {name}", code="exists"), status=409)
+
+            target_skill_md = new_dir / "SKILL.md" if moved else skill_md
             try:
-                root = SKILLS_DIR.resolve()
-                resolved = new_dir.resolve()
-                resolved.relative_to(root)  # 必须仍在 skills 根内
-                if resolved == root:
-                    raise ValueError("refuse skills root")
-            except Exception:
-                return web.json_response(_openai_error("非法路径", code="invalid_path"), status=400)
-            if new_dir.resolve() != old_dir.resolve() and new_dir.exists():
-                return web.json_response(_openai_error(f"目标分类下已存在同名技能: {name}", code="exists"), status=409)
-            try:
-                import shutil
-                shutil.copytree(old_dir, new_dir)
-                new_skill_md = new_dir / "SKILL.md"
-                self._write_skill_md(new_skill_md, md)
-                self._write_skill_versions(new_skill_md, history)
-                if old_dir.resolve() != new_dir.resolve():
-                    shutil.rmtree(old_dir)
+                if moved:
+                    new_dir.parent.mkdir(parents=True, exist_ok=True)
+                    old_dir.replace(new_dir)
+                updates = {
+                    **reference_updates,
+                    target_skill_md: md,
+                    self._skill_versions_path(target_skill_md): json.dumps(history, ensure_ascii=False, indent=2),
+                }
+                self._write_text_transaction(updates)
             except Exception as exc:
-                return web.json_response(_openai_error(f"移动技能失败: {exc}"), status=500)
-        logger.info("[api_server] web skill '%s' updated by %s (category %s→%s)", name, user, old_category, new_category)
-        return web.json_response({"object": "saved", "name": name, "category": new_category})
+                if moved and new_dir.exists() and not old_dir.exists():
+                    try:
+                        old_dir.parent.mkdir(parents=True, exist_ok=True)
+                        new_dir.replace(old_dir)
+                    except OSError:
+                        logger.exception("[api_server] restore web skill directory %s failed", name)
+                return web.json_response(_openai_error(f"写技能失败: {exc}"), status=500)
+        logger.info(
+            "[api_server] web skill '%s' updated by %s (display %s→%s, category %s→%s)",
+            name,
+            user,
+            old_display_name,
+            new_display_name,
+            old_category,
+            new_category,
+        )
+        return web.json_response({
+            "object": "saved",
+            "name": name,
+            "display_name": new_display_name,
+            "category": new_category,
+        })
 
     async def _handle_list_web_skill_versions(self, request: "web.Request") -> "web.Response":
         """GET /api/skills/{name}/versions — 列出网页技能的全部不可变版本。"""
@@ -6481,6 +7087,7 @@ LIMIT 10001
             self._normalize_skill_resource_names(snapshot.get("toolsets")),
             self._normalize_skill_resource_names(snapshot.get("database_bindings")),
             self._normalize_skill_database_scopes(snapshot.get("database_scopes")),
+            self._skill_display_name(fm, name),
         )
         history["active_version"] = target_version
         try:
@@ -11602,6 +12209,14 @@ LIMIT 10001
             self._app.router.add_delete("/api/db-profiles/{profile_id}", self._handle_delete_db_profile)
             self._app.router.add_get("/api/db-profiles/{profile_id}/schema", self._handle_get_db_profile_schema)
             self._app.router.add_post("/api/mcp-servers", self._handle_add_mcp_server)
+            self._app.router.add_post("/api/mcp-commands/preview", self._handle_preview_command_mcps)
+            self._app.router.add_post("/api/mcp-commands/import", self._handle_import_command_mcps)
+            self._app.router.add_get("/api/mcp-commands/access-requests", self._handle_list_command_mcp_access)
+            self._app.router.add_post(
+                "/api/mcp-commands/{name}/access",
+                self._handle_grant_command_mcp_access,
+            )
+            self._app.router.add_get("/api/mcp-servers/{name}/references", self._handle_get_mcp_references)
             self._app.router.add_delete("/api/mcp-servers/{name}", self._handle_delete_mcp_server)
             self._app.router.add_get("/api/plugins", self._handle_list_plugins)
             self._app.router.add_post("/api/plugins/reload", self._handle_reload_plugins)
