@@ -2632,6 +2632,115 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         }
         return web.json_response({"object": "dashboard.summary", "data": data})
 
+    def _require_monitoring_admin(self, request: "web.Request") -> tuple[Optional[str], Optional["web.Response"]]:
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return None, auth_err
+        user, admin_err = self._require_admin(request)
+        if admin_err is not None:
+            return None, admin_err
+        return user, None
+
+    async def _handle_monitoring_summary(self, request: "web.Request") -> "web.Response":
+        _, err = self._require_monitoring_admin(request)
+        if err is not None:
+            return err
+        from gateway.observability import get_monitoring_store
+
+        range_key = str(request.query.get("range") or "7d").lower()
+        return web.json_response({
+            "object": "monitoring.summary",
+            "data": get_monitoring_store().summary(range_key),
+        })
+
+    async def _handle_monitoring_runs(self, request: "web.Request") -> "web.Response":
+        _, err = self._require_monitoring_admin(request)
+        if err is not None:
+            return err
+        from gateway.observability import get_monitoring_store
+
+        try:
+            page = max(1, int(request.query.get("page") or 1))
+            page_size = max(1, min(100, int(request.query.get("page_size") or 20)))
+        except (TypeError, ValueError):
+            return web.json_response(_openai_error("分页参数无效", code="invalid_pagination"), status=400)
+        status = str(request.query.get("status") or "").strip().lower()
+        if status and status not in {"queued", "running", "completed", "failed", "cancelled"}:
+            return web.json_response(_openai_error("Run 状态筛选无效", code="invalid_run_status"), status=400)
+        entrypoint = str(request.query.get("entrypoint") or "").strip().lower()
+        if entrypoint and entrypoint not in {"conversation", "run_now", "scheduled"}:
+            return web.json_response(_openai_error("运行入口筛选无效", code="invalid_entrypoint"), status=400)
+        data = get_monitoring_store().list_runs(
+            page=page,
+            page_size=page_size,
+            status=status,
+            entrypoint=entrypoint,
+            search=str(request.query.get("search") or "").strip(),
+        )
+        return web.json_response({"object": "monitoring.run.list", "data": data})
+
+    async def _handle_monitoring_alerts(self, request: "web.Request") -> "web.Response":
+        _, err = self._require_monitoring_admin(request)
+        if err is not None:
+            return err
+        from gateway.observability import get_monitoring_store
+
+        status = str(request.query.get("status") or "").strip().lower()
+        if status and status not in {"open", "acknowledged", "resolved"}:
+            return web.json_response(_openai_error("告警状态筛选无效", code="invalid_alert_status"), status=400)
+        return web.json_response({
+            "object": "monitoring.alert.list",
+            "data": {"items": get_monitoring_store().list_alerts(status=status)},
+        })
+
+    async def _handle_acknowledge_monitoring_alert(self, request: "web.Request") -> "web.Response":
+        user, err = self._require_monitoring_admin(request)
+        if err is not None:
+            return err
+        from gateway.observability import get_monitoring_store
+
+        try:
+            alert_id = int(request.match_info.get("alert_id") or 0)
+        except (TypeError, ValueError):
+            alert_id = 0
+        if alert_id <= 0:
+            return web.json_response(_openai_error("告警 ID 无效", code="invalid_alert_id"), status=400)
+        alert = get_monitoring_store().acknowledge_alert(alert_id, user or "")
+        if alert is None:
+            return web.json_response(_openai_error("告警不存在", code="alert_not_found"), status=404)
+        return web.json_response({"object": "monitoring.alert", "data": alert})
+
+    async def _handle_monitoring_settings(self, request: "web.Request") -> "web.Response":
+        _, err = self._require_monitoring_admin(request)
+        if err is not None:
+            return err
+        from gateway.observability import get_monitoring_store, get_trace_exporter
+
+        return web.json_response({
+            "object": "monitoring.settings",
+            "data": {
+                "settings": get_monitoring_store().get_settings(),
+                "exporter": get_trace_exporter().status(),
+            },
+        })
+
+    async def _handle_update_monitoring_settings(self, request: "web.Request") -> "web.Response":
+        user, err = self._require_monitoring_admin(request)
+        if err is not None:
+            return err
+        body, body_err = await self._read_json_body(request)
+        if body_err:
+            return body_err
+        from gateway.observability import get_monitoring_store
+
+        value = body.get("settings") if isinstance(body, dict) else None
+        try:
+            settings = get_monitoring_store().update_settings(value, user or "")
+        except ValueError as exc:
+            return web.json_response(_openai_error(str(exc), code="invalid_monitoring_settings"), status=400)
+        logger.info("[api_server] monitoring settings updated by %s", user)
+        return web.json_response({"object": "monitoring.settings", "data": {"settings": settings}})
+
     def _web_models_path(self):
         from hermes_cli.config import get_hermes_home
         return get_hermes_home() / "web_models.json"
@@ -10756,11 +10865,32 @@ LIMIT 10001
         self._run_streams_created[run_id] = created_at
         self._run_approval_sessions[run_id] = approval_session_key
 
-        event_cb = self._make_run_event_callback(run_id, loop)
+        from gateway.observability import start_observed_run
+
+        observed_run = start_observed_run(
+            run_id=run_id,
+            entrypoint="run_now",
+            user_id=owner_key,
+            session_id=str(session_id or ""),
+            model=self._default_runtime_model_name(),
+            inputs={
+                "job_id": job_id,
+                "job_name": job_name,
+                "prompt": str(job.get("prompt") or ""),
+            },
+            job_id=job_id,
+            started_at=created_at,
+        )
+        run_event_cb = self._make_run_event_callback(run_id, loop)
+
+        def event_cb(event_type: str, tool_name: str = None, preview: str = None, args=None, **kwargs):
+            observed_run.progress(event_type, tool_name, kwargs.get("result"))
+            run_event_cb(event_type, tool_name, preview, args, **kwargs)
 
         def _text_cb(delta: Optional[str]) -> None:
             if delta is None:
                 return
+            observed_run.progress("message.delta")
             try:
                 loop.call_soon_threadsafe(q.put_nowait, {
                     "event": "message.delta",
@@ -10788,12 +10918,16 @@ LIMIT 10001
             failure: Dict[str, Any] = {}
             artifacts: List[Dict[str, Any]] = []
             source_artifacts: List[Dict[str, Any]] = []
+            result: Any = None
+            usage: Dict[str, Any] = {}
             try:
                 self._set_run_status(run_id, "running")
                 agent = self._create_agent(
                     session_id=session_id,
                     stream_delta_callback=_text_cb,
                     tool_progress_callback=event_cb,
+                    tool_start_callback=observed_run.tool_started,
+                    tool_complete_callback=observed_run.tool_completed,
                     gateway_session_key=owner_key or None,
                 )
                 self._active_run_agents[run_id] = agent
@@ -10823,9 +10957,9 @@ LIMIT 10001
                     try:
                         built = _build_job_prompt(job)
                     except Exception as exc:  # 含 CronPromptInjectionBlocked
-                        return {"failed": True, "error": f"build prompt failed: {exc}"}
+                        return {"failed": True, "error": f"build prompt failed: {exc}"}, {}
                     if not built:
-                        return {"final_response": "（脚本无输出，本次跳过执行）"}
+                        return {"final_response": "（脚本无输出，本次跳过执行）"}, {}
 
                     approval_token = None
                     session_tokens = []
@@ -10844,12 +10978,17 @@ LIMIT 10001
                         enable_session_yolo(approval_session_key)
                         register_gateway_notify(approval_session_key, _approval_notify)
                         conversation_history = self._conversation_history_for_session(session_id)
-                        return agent.run_conversation(
+                        run_result = agent.run_conversation(
                             user_message=built,
                             conversation_history=conversation_history,
                             task_id=session_id,
                             persist_user_message=str(job.get("prompt") or built),
                         )
+                        return run_result, {
+                            "input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
+                            "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
+                            "total_tokens": getattr(agent, "session_total_tokens", 0) or 0,
+                        }
                     finally:
                         try:
                             disable_session_yolo(approval_session_key)
@@ -10869,7 +11008,7 @@ LIMIT 10001
                                 except Exception:
                                     pass
 
-                result = await asyncio.get_running_loop().run_in_executor(None, _run_sync)
+                result, usage = await asyncio.get_running_loop().run_in_executor(None, _run_sync)
                 if isinstance(result, dict) and result.get("failed"):
                     failure = _public_run_failure_fields(
                         build_run_error_from_result(result, run_id=run_id)
@@ -10948,6 +11087,18 @@ LIMIT 10001
                 except Exception:
                     pass
             finally:
+                observed_status = self._run_statuses.get(run_id, {})
+                try:
+                    observed_run.finish(
+                        status=str(observed_status.get("status") or "failed"),
+                        result=result,
+                        usage=usage,
+                        error_code=str(observed_status.get("error_code") or ""),
+                        error_message=str(observed_status.get("error_message") or failed_error or ""),
+                        completed_at=time.time(),
+                    )
+                except Exception:
+                    logger.exception("[api_server] failed to persist run-now monitoring run %s", run_id)
                 # 落盘运行记录,保证"查看记录"历史与定时执行一致。
                 try:
                     from cron.jobs import save_job_output, save_job_output_metadata
@@ -12155,12 +12306,35 @@ LIMIT 10001
         self._run_streams_created[run_id] = created_at
         self._run_approval_sessions[run_id] = approval_session_key
 
-        event_cb = self._make_run_event_callback(run_id, loop)
+        from gateway.observability import start_observed_run
+
+        observed_run = start_observed_run(
+            run_id=run_id,
+            entrypoint="conversation",
+            user_id=run_owner,
+            session_id=str(session_id or ""),
+            model=effective_model_name,
+            inputs={
+                "user_message": user_message,
+                "conversation_history": conversation_history,
+                "instructions": instructions,
+                "knowledge_bases": allowed_kb_names,
+                "toolsets": run_toolsets or [],
+                "skills": skill_names,
+            },
+            started_at=created_at,
+        )
+        run_event_cb = self._make_run_event_callback(run_id, loop)
+
+        def event_cb(event_type: str, tool_name: str = None, preview: str = None, args=None, **kwargs):
+            observed_run.progress(event_type, tool_name, kwargs.get("result"))
+            run_event_cb(event_type, tool_name, preview, args, **kwargs)
 
         # Also wire stream_delta_callback so message.delta events flow through.
         def _text_cb(delta: Optional[str]) -> None:
             if delta is None:
                 return
+            observed_run.progress("message.delta")
             try:
                 loop.call_soon_threadsafe(q.put_nowait, {
                     "event": "message.delta",
@@ -12197,6 +12371,8 @@ LIMIT 10001
         )
 
         async def _run_and_close():
+            result: Any = None
+            usage: Dict[str, Any] = {}
             try:
                 self._set_run_status(run_id, "running")
 
@@ -12254,6 +12430,8 @@ LIMIT 10001
                             session_id=session_id,
                             stream_delta_callback=_text_cb,
                             tool_progress_callback=event_cb,
+                            tool_start_callback=observed_run.tool_started,
+                            tool_complete_callback=observed_run.tool_completed,
                             gateway_session_key=gateway_session_key,
                             toolsets=run_toolsets,
                             model_override=model_runtime_override,
@@ -12440,6 +12618,23 @@ LIMIT 10001
                 except Exception:
                     pass
             finally:
+                observed_status = self._run_statuses.get(run_id, {})
+                try:
+                    observed_run.finish(
+                        status=str(observed_status.get("status") or "failed"),
+                        result=result,
+                        usage=usage,
+                        error_code=str(observed_status.get("error_code") or ""),
+                        error_message=str(observed_status.get("error_message") or ""),
+                        completed_at=float(
+                            observed_status.get("completed_at")
+                            or observed_status.get("failed_at")
+                            or observed_status.get("cancelled_at")
+                            or time.time()
+                        ),
+                    )
+                except Exception:
+                    logger.exception("[api_server] failed to persist monitoring run %s", run_id)
                 try:
                     self._record_dashboard_run(self._run_statuses.get(run_id, {}))
                 except (OSError, TypeError, ValueError):
@@ -12740,6 +12935,15 @@ LIMIT 10001
             self._app.router.add_get("/api/dashboard/model-usage-share", self._handle_dashboard_model_usage_share)
             self._app.router.add_get("/api/dashboard/kb-hit-rates", self._handle_dashboard_kb_hit_rates)
             self._app.router.add_get("/api/dashboard/summary", self._handle_dashboard_summary)
+            self._app.router.add_get("/api/monitoring/summary", self._handle_monitoring_summary)
+            self._app.router.add_get("/api/monitoring/runs", self._handle_monitoring_runs)
+            self._app.router.add_get("/api/monitoring/alerts", self._handle_monitoring_alerts)
+            self._app.router.add_patch(
+                "/api/monitoring/alerts/{alert_id}/acknowledge",
+                self._handle_acknowledge_monitoring_alert,
+            )
+            self._app.router.add_get("/api/monitoring/settings", self._handle_monitoring_settings)
+            self._app.router.add_put("/api/monitoring/settings", self._handle_update_monitoring_settings)
             self._app.router.add_get("/api/models", self._handle_list_web_models)
             self._app.router.add_put("/api/models/{model_id}/default", self._handle_set_default_web_model)
             self._app.router.add_get("/api/models/{model_id}", self._handle_get_web_model)

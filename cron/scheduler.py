@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import uuid
 from dataclasses import dataclass, field
 
 # fcntl is Unix-only; on Windows use msvcrt for file locking
@@ -1544,6 +1545,11 @@ def run_job(job: dict) -> CronRunResult:
     logger.info("Prompt: %s", prompt[:100])
 
     agent = None
+    observed_run = None
+    observed_result: Any = None
+    observed_status = "failed"
+    observed_error_code = ""
+    observed_error_message = ""
 
     # Use ContextVars for per-job session/delivery state so parallel jobs
     # don't clobber each other's targets (os.environ is process-global).
@@ -1822,6 +1828,33 @@ def run_job(job: dict) -> CronRunResult:
                 captured_artifacts.append(public_artifact(owned))
                 seen.add(artifact_id)
 
+        from gateway.observability import start_observed_run
+
+        observed_run = start_observed_run(
+            run_id=f"cronrun_{uuid.uuid4().hex}",
+            entrypoint="scheduled",
+            user_id=_owner,
+            session_id=_cron_session_id,
+            model=model,
+            inputs={
+                "job_id": job_id,
+                "job_name": job_name,
+                "prompt": prompt,
+                "conversation_history": _conversation_history,
+            },
+            job_id=job_id,
+        )
+
+        def _capture_and_observe_progress(
+            event_type: str,
+            tool_name: str = None,
+            preview: str = None,
+            args: Any = None,
+            **kwargs: Any,
+        ) -> None:
+            _capture_artifact_progress(event_type, tool_name, preview, args, **kwargs)
+            observed_run.progress(event_type, tool_name, kwargs.get("result"))
+
         agent = AIAgent(
             model=model,
             api_key=runtime.get("api_key"),
@@ -1853,7 +1886,9 @@ def run_job(job: dict) -> CronRunResult:
             platform="cron",
             session_id=_cron_session_id,
             session_db=_session_db,
-            tool_progress_callback=_capture_artifact_progress,
+            tool_progress_callback=_capture_and_observe_progress,
+            tool_start_callback=observed_run.tool_started,
+            tool_complete_callback=observed_run.tool_completed,
         )
         
         # Run the agent with an *inactivity*-based timeout: the job can run
@@ -1895,6 +1930,7 @@ def run_job(job: dict) -> CronRunResult:
             if _cron_inactivity_limit is None:
                 # Unlimited — just wait for the result.
                 result = _cron_future.result()
+                observed_result = result
             else:
                 result = None
                 while True:
@@ -1903,6 +1939,7 @@ def run_job(job: dict) -> CronRunResult:
                     )
                     if done:
                         result = _cron_future.result()
+                        observed_result = result
                         break
                     # Agent still running — check inactivity.
                     _idle_secs = 0.0
@@ -1998,6 +2035,7 @@ def run_job(job: dict) -> CronRunResult:
 """
         
         logger.info("Job '%s' completed successfully", job_name)
+        observed_status = "completed"
         return CronRunResult(
             True,
             output,
@@ -2013,6 +2051,9 @@ def run_job(job: dict) -> CronRunResult:
         if not isinstance(error_contract, dict):
             error_contract = build_run_error(error=e, run_id=job_id)
         public_error = error_contract["error_message"]
+        observed_status = "failed"
+        observed_error_code = str(error_contract.get("error_code") or "")
+        observed_error_message = str(public_error or "")
         
         output = f"""# Cron Job: {job_name} (FAILED)
 
@@ -2037,6 +2078,21 @@ def run_job(job: dict) -> CronRunResult:
         )
 
     finally:
+        if observed_run is not None:
+            try:
+                observed_run.finish(
+                    status=observed_status,
+                    result=observed_result,
+                    usage={
+                        "input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
+                        "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
+                        "total_tokens": getattr(agent, "session_total_tokens", 0) or 0,
+                    },
+                    error_code=observed_error_code,
+                    error_message=observed_error_message,
+                )
+            except Exception:
+                logger.exception("Job '%s': failed to persist scheduled monitoring run", job_id)
         reset_current_cron_session(_cron_context_token)
         # Restore TERMINAL_CWD to whatever it was before this job ran.  We
         # only ever mutate it when the job has a workdir; see the setup block

@@ -116,6 +116,7 @@ dependencies = [
   # install rather than gating it behind an extra + a mid-session lazy install
   # (which deadlocked the CLI under prompt_toolkit — see #40490).
   "Pillow==12.2.0",
+  "langsmith==0.10.16",
 ]
 
 [project.optional-dependencies]
