@@ -2490,6 +2490,42 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         )
         return web.json_response({"object": "monitoring.run.list", "data": data})
 
+    async def _handle_monitoring_run_trace(self, request: "web.Request") -> "web.Response":
+        _, err = self._require_monitoring_admin(request)
+        if err is not None:
+            return err
+        from gateway.observability import fetch_langsmith_trace, get_monitoring_store
+
+        run_id = str(request.match_info.get("run_id") or "").strip()
+        if not run_id or len(run_id) > 200:
+            return web.json_response(_openai_error("Run ID 无效", code="invalid_run_id"), status=400)
+        run = get_monitoring_store().get_run(run_id)
+        if run is None:
+            return web.json_response(_openai_error("Run 不存在", code="monitoring_run_not_found"), status=404)
+        if not str(run.get("trace_url") or "").strip():
+            return web.json_response(
+                _openai_error("Trace 尚未完成同步，请稍后重试", code="trace_not_ready"),
+                status=409,
+            )
+        try:
+            data = await asyncio.wait_for(fetch_langsmith_trace(run, timeout_seconds=8.0), timeout=8.5)
+        except asyncio.TimeoutError:
+            return web.json_response(
+                _openai_error("LangSmith 响应超时，请重试或前往 LangSmith 查看", code="trace_timeout"),
+                status=504,
+            )
+        except LookupError as exc:
+            return web.json_response(_openai_error(str(exc), code="trace_not_found"), status=404)
+        except RuntimeError as exc:
+            return web.json_response(_openai_error(str(exc), code="trace_unavailable"), status=503)
+        except Exception as exc:
+            logger.warning("[api_server] LangSmith trace read failed: %s", type(exc).__name__)
+            return web.json_response(
+                _openai_error("LangSmith Trace 暂时无法读取，请稍后重试", code="trace_upstream_error"),
+                status=502,
+            )
+        return web.json_response({"object": "monitoring.trace", "data": data})
+
     async def _handle_monitoring_alerts(self, request: "web.Request") -> "web.Response":
         _, err = self._require_monitoring_admin(request)
         if err is not None:
@@ -12740,6 +12776,10 @@ LIMIT 10001
             self._app.router.add_get("/api/dashboard/summary", self._handle_dashboard_summary)
             self._app.router.add_get("/api/monitoring/summary", self._handle_monitoring_summary)
             self._app.router.add_get("/api/monitoring/runs", self._handle_monitoring_runs)
+            self._app.router.add_get(
+                "/api/monitoring/runs/{run_id}/trace",
+                self._handle_monitoring_run_trace,
+            )
             self._app.router.add_get("/api/monitoring/alerts", self._handle_monitoring_alerts)
             self._app.router.add_patch(
                 "/api/monitoring/alerts/{alert_id}/acknowledge",

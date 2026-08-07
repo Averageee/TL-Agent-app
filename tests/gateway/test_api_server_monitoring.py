@@ -1,3 +1,4 @@
+import asyncio
 import time
 from unittest.mock import MagicMock
 
@@ -21,6 +22,10 @@ def _app(adapter):
     app = web.Application()
     app.router.add_get("/api/monitoring/summary", adapter._handle_monitoring_summary)
     app.router.add_get("/api/monitoring/runs", adapter._handle_monitoring_runs)
+    app.router.add_get(
+        "/api/monitoring/runs/{run_id}/trace",
+        adapter._handle_monitoring_run_trace,
+    )
     app.router.add_get("/api/monitoring/alerts", adapter._handle_monitoring_alerts)
     app.router.add_patch(
         "/api/monitoring/alerts/{alert_id}/acknowledge",
@@ -118,3 +123,51 @@ async def test_monitoring_rejects_invalid_filters(store):
     async with TestClient(TestServer(_app(adapter))) as client:
         assert (await client.get("/api/monitoring/runs?status=unknown")).status == 400
         assert (await client.get("/api/monitoring/alerts?status=unknown")).status == 400
+
+
+@pytest.mark.asyncio
+async def test_monitoring_trace_endpoint_returns_sanitized_cloud_data(store, monkeypatch):
+    _seed_failed_run(store)
+    store.set_trace_url("run-api", "https://smith.langchain.com/o/example/projects/p/example/trace/example")
+
+    async def fake_fetch(run, *, timeout_seconds):
+        assert run["run_id"] == "run-api"
+        assert timeout_seconds == 8.0
+        return {
+            "run_id": "run-api",
+            "trace_id": "trace-api",
+            "trace_url": run["trace_url"],
+            "project": "tl-agent-production",
+            "nodes": [{"id": "node-a", "name": "TL-Agent conversation", "depth": 0}],
+            "truncated": False,
+        }
+
+    monkeypatch.setattr(observability, "fetch_langsmith_trace", fake_fetch)
+    adapter = _adapter()
+    async with TestClient(TestServer(_app(adapter))) as client:
+        response = await client.get("/api/monitoring/runs/run-api/trace")
+        payload = await response.json()
+
+    assert response.status == 200
+    assert payload["data"]["nodes"][0]["name"] == "TL-Agent conversation"
+
+
+@pytest.mark.asyncio
+async def test_monitoring_trace_endpoint_handles_not_ready_and_timeout(store, monkeypatch):
+    _seed_failed_run(store)
+    adapter = _adapter()
+    async with TestClient(TestServer(_app(adapter))) as client:
+        not_ready = await client.get("/api/monitoring/runs/run-api/trace")
+        assert not_ready.status == 409
+
+        store.set_trace_url("run-api", "https://smith.langchain.com/o/example/projects/p/example/trace/example")
+
+        async def timed_out(*args, **kwargs):
+            raise asyncio.TimeoutError
+
+        monkeypatch.setattr(observability, "fetch_langsmith_trace", timed_out)
+        timeout = await client.get("/api/monitoring/runs/run-api/trace")
+        payload = await timeout.json()
+
+    assert timeout.status == 504
+    assert payload["error"]["code"] == "trace_timeout"

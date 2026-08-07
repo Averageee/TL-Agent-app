@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -37,6 +38,9 @@ _PII_PATTERNS = (
 _TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 _ALERT_STATUSES = {"open", "acknowledged", "resolved"}
 _ENTRYPOINTS = {"conversation", "run_now", "scheduled"}
+_TRACE_DETAIL_MAX_RUNS = 200
+_TRACE_DETAIL_MAX_ITEMS = 100
+_TRACE_DETAIL_MAX_TEXT = 20_000
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "refresh_seconds": 15,
@@ -156,6 +160,31 @@ def redact_trace_value(value: Any, *, depth: int = 0) -> Any:
     if len(text) > 200_000:
         text = f"{text[:200_000]}\n[TRUNCATED {len(text) - 200_000} CHARS]"
     return text
+
+
+def compact_trace_value(value: Any, *, depth: int = 0) -> Any:
+    """Redact Cloud trace data and bound its size for the admin API."""
+    if depth == 0:
+        value = redact_trace_value(value)
+    if depth > 8:
+        return "[TRUNCATED_DEPTH]"
+    if isinstance(value, Mapping):
+        result: Dict[str, Any] = {}
+        for index, (key, item) in enumerate(value.items()):
+            if index >= _TRACE_DETAIL_MAX_ITEMS:
+                result["_truncated"] = "[TRUNCATED_ITEMS]"
+                break
+            result[str(key)] = compact_trace_value(item, depth=depth + 1)
+        return result
+    if isinstance(value, (list, tuple, set)):
+        items = list(value)
+        result = [compact_trace_value(item, depth=depth + 1) for item in items[:_TRACE_DETAIL_MAX_ITEMS]]
+        if len(items) > _TRACE_DETAIL_MAX_ITEMS:
+            result.append("[TRUNCATED_ITEMS]")
+        return result
+    if isinstance(value, str) and len(value) > _TRACE_DETAIL_MAX_TEXT:
+        return f"{value[:_TRACE_DETAIL_MAX_TEXT]}\n[TRUNCATED {len(value) - _TRACE_DETAIL_MAX_TEXT} CHARS]"
+    return value
 
 
 def anonymize_user_id(user_id: str) -> str:
@@ -613,6 +642,11 @@ class MonitoringStore:
         with self._connect() as conn:
             conn.execute("UPDATE monitoring_runs SET trace_url=? WHERE run_id=?", (str(url or "")[:2000], run_id))
 
+    def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM monitoring_runs WHERE run_id=?", (str(run_id or ""),)).fetchone()
+        return dict(row) if row is not None else None
+
     def upsert_alert(
         self,
         *,
@@ -1024,6 +1058,8 @@ _STORE: Optional[MonitoringStore] = None
 _STORE_LOCK = threading.Lock()
 _EXPORTER: Optional[TraceExporter] = None
 _EXPORTER_LOCK = threading.Lock()
+_PROJECT_ID_CACHE: Dict[str, tuple[str, float]] = {}
+_PROJECT_ID_CACHE_LOCK = threading.Lock()
 
 
 def get_monitoring_store() -> MonitoringStore:
@@ -1042,6 +1078,141 @@ def get_trace_exporter() -> TraceExporter:
             if _EXPORTER is None:
                 _EXPORTER = TraceExporter()
     return _EXPORTER
+
+
+def _trace_timestamp(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.timestamp()
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _trace_project_id(trace_url: str) -> str:
+    match = re.search(r"/projects/p/([0-9a-fA-F-]{36})(?:/|$)", str(trace_url or ""))
+    if not match or not _is_uuid(match.group(1)):
+        return ""
+    return str(uuid.UUID(match.group(1)))
+
+
+async def _resolve_langsmith_project_id(client: Any, project_name: str, timeout_seconds: float) -> str:
+    cached = _PROJECT_ID_CACHE.get(project_name)
+    if cached and _now() - cached[1] < 600:
+        return cached[0]
+    project = await asyncio.wait_for(
+        asyncio.to_thread(client.read_project, project_name=project_name),
+        timeout=max(0.5, timeout_seconds),
+    )
+    project_id = str(getattr(project, "id", "") or "")
+    if not _is_uuid(project_id):
+        raise LookupError("LangSmith Project 不存在")
+    project_id = str(uuid.UUID(project_id))
+    with _PROJECT_ID_CACHE_LOCK:
+        _PROJECT_ID_CACHE[project_name] = (project_id, _now())
+    return project_id
+
+
+def _serialize_langsmith_run(run: Any) -> Dict[str, Any]:
+    started_at = _trace_timestamp(getattr(run, "start_time", None))
+    completed_at = _trace_timestamp(getattr(run, "end_time", None))
+    latency = getattr(run, "latency_seconds", None)
+    try:
+        duration_ms = max(0, int(float(latency) * 1000)) if latency is not None else 0
+    except (TypeError, ValueError):
+        duration_ms = 0
+    if not duration_ms and started_at is not None and completed_at is not None:
+        duration_ms = max(0, int((completed_at - started_at) * 1000))
+    parents = list(getattr(run, "parent_run_ids", None) or [])
+    parent_id = str(parents[-1]) if parents else str(getattr(run, "parent_run_id", "") or "")
+    tags = [str(item)[:120] for item in list(getattr(run, "tags", None) or [])[:50]]
+    status = getattr(run, "status", "")
+    status = str(getattr(status, "value", status) or "")
+    return {
+        "id": str(getattr(run, "id", "") or ""),
+        "parent_run_id": parent_id,
+        "name": str(getattr(run, "name", "") or "Run")[:200],
+        "run_type": str(getattr(run, "run_type", "") or "chain")[:80],
+        "status": status[:80],
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "duration_ms": duration_ms,
+        "input_tokens": max(0, int(getattr(run, "prompt_tokens", 0) or 0)),
+        "output_tokens": max(0, int(getattr(run, "completion_tokens", 0) or 0)),
+        "total_tokens": max(0, int(getattr(run, "total_tokens", 0) or 0)),
+        "inputs": compact_trace_value(getattr(run, "inputs", None)),
+        "outputs": compact_trace_value(getattr(run, "outputs", None)),
+        "error": compact_trace_value(getattr(run, "error", None)),
+        "tags": tags,
+        "is_root": bool(getattr(run, "is_root", False)),
+        "dotted_order": str(getattr(run, "dotted_order", "") or "")[:2000],
+    }
+
+
+def _add_trace_depth(nodes: List[Dict[str, Any]]) -> None:
+    node_map = {node["id"]: node for node in nodes if node.get("id")}
+    for node in nodes:
+        depth = 0
+        parent_id = node.get("parent_run_id")
+        visited = set()
+        while parent_id and parent_id in node_map and parent_id not in visited and depth < 20:
+            visited.add(parent_id)
+            depth += 1
+            parent_id = node_map[parent_id].get("parent_run_id")
+        node["depth"] = depth
+
+
+async def fetch_langsmith_trace(local_run: Mapping[str, Any], *, timeout_seconds: float = 8.0) -> Dict[str, Any]:
+    """Read one exported trace from LangSmith without exposing credentials."""
+    if not os.getenv("LANGSMITH_API_KEY", "").strip():
+        raise RuntimeError("LangSmith API Key 未配置")
+    trace_id = str(local_run.get("trace_id") or "")
+    if not _is_uuid(trace_id):
+        raise LookupError("Trace ID 无效")
+
+    from langsmith import Client
+
+    started = time.monotonic()
+    client = Client(auto_batch_tracing=False, timeout_ms=max(1000, int(timeout_seconds * 1000)))
+    project_name = _langsmith_project_name()
+    project_id = _trace_project_id(str(local_run.get("trace_url") or ""))
+    if not project_id:
+        project_id = await _resolve_langsmith_project_id(client, project_name, min(3.0, timeout_seconds))
+    remaining = max(0.5, timeout_seconds - (time.monotonic() - started))
+    fields = [
+        "ID", "NAME", "RUN_TYPE", "STATUS", "START_TIME", "END_TIME", "LATENCY_SECONDS",
+        "ERROR", "INPUTS", "OUTPUTS", "PARENT_RUN_IDS", "TRACE_ID", "DOTTED_ORDER",
+        "IS_ROOT", "TOTAL_TOKENS", "PROMPT_TOKENS", "COMPLETION_TOKENS", "TAGS",
+    ]
+    nodes: List[Dict[str, Any]] = []
+    truncated = False
+    async for run in client.runs.query(
+        project_ids=[project_id],
+        trace_id=trace_id,
+        selects=fields,
+        page_size=100,
+        timeout=remaining,
+    ):
+        if len(nodes) >= _TRACE_DETAIL_MAX_RUNS:
+            truncated = True
+            break
+        nodes.append(_serialize_langsmith_run(run))
+    if not nodes:
+        raise LookupError("LangSmith Trace 不存在或已过期")
+    nodes.sort(key=lambda item: (item.get("dotted_order") or "", item.get("started_at") or 0))
+    _add_trace_depth(nodes)
+    return {
+        "run_id": str(local_run.get("run_id") or ""),
+        "trace_id": trace_id,
+        "trace_url": str(local_run.get("trace_url") or ""),
+        "project": project_name,
+        "nodes": nodes,
+        "truncated": truncated,
+    }
 
 
 def start_observed_run(

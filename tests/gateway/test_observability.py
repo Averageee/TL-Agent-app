@@ -1,4 +1,6 @@
 import sqlite3
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -65,6 +67,35 @@ def test_trace_redacts_credentials_and_required_pii():
     assert "13800138000" not in value["message"]
     assert "test@example.com" not in value["message"]
     assert "110101199003071234" not in value["message"]
+
+
+def test_cloud_trace_serialization_redacts_and_bounds_detail_values():
+    run = SimpleNamespace(
+        id="node-a",
+        parent_run_ids=[],
+        name="tool-a",
+        run_type="tool",
+        status="success",
+        start_time=datetime.fromtimestamp(100, tz=timezone.utc),
+        end_time=datetime.fromtimestamp(102, tz=timezone.utc),
+        latency_seconds=2,
+        prompt_tokens=10,
+        completion_tokens=5,
+        total_tokens=15,
+        inputs={"authorization": "Bearer top-secret-token", "prompt": "x" * 25_000},
+        outputs={"email": "test@example.com"},
+        error=None,
+        tags=["tool"],
+        is_root=False,
+        dotted_order="1.2",
+    )
+
+    value = observability._serialize_langsmith_run(run)
+
+    assert value["inputs"]["authorization"] == "[REDACTED]"
+    assert len(value["inputs"]["prompt"]) < 21_000
+    assert "test@example.com" not in value["outputs"]["email"]
+    assert value["duration_ms"] == 2000
 
 
 @pytest.mark.parametrize("entrypoint", ["conversation", "run_now", "scheduled"])
