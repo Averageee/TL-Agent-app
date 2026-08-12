@@ -33,6 +33,8 @@ Requires:
 """
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -132,6 +134,11 @@ _WEB_ATTACHMENT_EXTS = {
 }
 _WEB_ATTACHMENT_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 _WEB_ATTACHMENT_MANIFEST_LOCK = threading.Lock()
+_JOB_DOWNLOAD_MAX_FILES = 100
+_JOB_DOWNLOAD_MAX_BYTES = 1024 * 1024 * 1024
+_JOB_DOWNLOAD_MAX_CHART_BYTES = 2 * 1024 * 1024
+_JOB_DOWNLOAD_MAX_TOTAL_CHART_BYTES = 6 * 1024 * 1024
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS = 30.0
 MAX_NORMALIZED_TEXT_LENGTH = 65_536  # 64 KB cap for normalized content parts
 MAX_CONTENT_LIST_SIZE = 1_000  # Max items when content is an array
@@ -3533,6 +3540,12 @@ FETCH FIRST 10001 ROWS ONLY
             "不要写成区分大小写的 \"date\"。"
         )
 
+    @staticmethod
+    def _db_profile_mcp_tool_policy() -> Dict[str, Any]:
+        # 表级授权只允许 query；结构查看同样由服务端生成只读 SQL，
+        # 不向模型暴露必然被范围守卫拒绝的 schema 工具。
+        return {"include": ["query"], "resources": False, "prompts": False}
+
     def _sync_db_profile_mcp(self, profile: Dict[str, Any]) -> str:
         """物化服务器连接对应的固定二进制 stdio MCP；密码仅从凭据池读取。"""
         from hermes_cli.config import read_raw_config, save_config
@@ -3598,7 +3611,7 @@ FETCH FIRST 10001 ROWS ONLY
             ],
             "enabled": True,
             "timeout": 120,
-            "tools": {"include": ["query", "schema"], "resources": False, "prompts": False},
+            "tools": self._db_profile_mcp_tool_policy(),
         }
         cfg["mcp_servers"] = servers
         save_config(cfg)
@@ -9869,6 +9882,7 @@ LIMIT 10001
         if not result:
             result = self._legacy_cron_result(document, raw_status)
         prompt = str(metadata.get("prompt") or job.get("prompt") or "").strip()
+        chart_count = len(self._cron_answer_chart_specs(result))
         return {
             "id": output_file.stem,
             "timestamp": output_file.stem,
@@ -9881,8 +9895,9 @@ LIMIT 10001
             "file_count": (
                 0
                 if artifacts_expired
-                else (len(artifacts) if artifacts else (1 if raw_status == "completed" else 0))
+                else (1 + len(artifacts) + chart_count if raw_status == "completed" else 0)
             ),
+            "chart_count": chart_count,
             "source_run_id": str(metadata.get("source_run_id") or ""),
         }
 
@@ -10634,6 +10649,97 @@ LIMIT 10001
             f"## 执行结果\n\n{str(record.get('content') or '')}\n"
         )
 
+    @staticmethod
+    def _cron_answer_chart_specs(content: Any) -> List[Dict[str, Any]]:
+        """Return chart specs that the web client can render from fenced JSON."""
+        def _number(value: Any) -> Optional[float]:
+            if value is None or value == "":
+                return None
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return None
+            return number if number == number and abs(number) != float("inf") else None
+
+        text = str(content or "")
+        fence_re = re.compile(
+            r"(?ms)^[ \t]{0,3}(?P<fence>`{3,}|~{3,})[ \t]*(?P<lang>[^\r\n]*)\r?\n"
+            r"(?P<body>.*?)^[ \t]{0,3}(?P=fence)[ \t]*$"
+        )
+        specs: List[Dict[str, Any]] = []
+        for match in fence_re.finditer(text):
+            language = match.group("lang").strip().split(maxsplit=1)[0].lower() if match.group("lang").strip() else ""
+            if language not in {"", "json", "application/json", "chart", "echart", "echarts"}:
+                continue
+            raw = match.group("body").strip()
+            if not raw or len(raw) > 50_000:
+                continue
+            try:
+                spec = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(spec, dict):
+                continue
+            chart_type = str(spec.get("type") or "").strip().lower()
+            if chart_type in {"bar", "line"}:
+                x_axis = spec.get("xAxis")
+                series = spec.get("series")
+                if not isinstance(x_axis, list) or not 1 <= len(x_axis) <= 100:
+                    continue
+                if any(not str(value).strip() for value in x_axis):
+                    continue
+                if not isinstance(series, list) or not 1 <= len(series) <= 8:
+                    continue
+                valid = True
+                for item in series:
+                    data = item.get("data") if isinstance(item, dict) else None
+                    if not isinstance(data, list) or len(data) != len(x_axis):
+                        valid = False
+                        break
+                    numbers = [_number(value) for value in data]
+                    if all(value is None for value in numbers):
+                        valid = False
+                        break
+                if valid:
+                    specs.append(spec)
+            elif chart_type == "pie":
+                data = spec.get("data")
+                if not isinstance(data, list) or not 2 <= len(data) <= 24:
+                    continue
+                values = []
+                valid = True
+                for item in data:
+                    name = str(item.get("name") or "").strip() if isinstance(item, dict) else ""
+                    value = _number(item.get("value")) if isinstance(item, dict) else None
+                    if not name or value is None or value < 0:
+                        valid = False
+                        break
+                    values.append(value)
+                if valid and any(value > 0 for value in values):
+                    specs.append(spec)
+        return specs
+
+    @staticmethod
+    def _decode_job_chart_png(chart: Any) -> Tuple[str, bytes]:
+        if not isinstance(chart, dict):
+            raise ValueError("图表文件无效")
+        filename = str(chart.get("filename") or "图表.png").strip()
+        data_url = chart.get("data_url")
+        prefix = "data:image/png;base64,"
+        if not isinstance(data_url, str) or not data_url.startswith(prefix):
+            raise ValueError("图表必须是 PNG")
+        try:
+            content = base64.b64decode(data_url[len(prefix):], validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("图表 PNG 编码无效") from exc
+        if not content.startswith(_PNG_SIGNATURE):
+            raise ValueError("图表 PNG 内容无效")
+        if not content or len(content) > _JOB_DOWNLOAD_MAX_CHART_BYTES:
+            raise ValueError("单个图表不能超过 2 MB")
+        if not filename.lower().endswith(".png"):
+            filename = f"{filename}.png"
+        return filename, content
+
     async def _handle_job_run_download(self, request: "web.Request") -> "web.Response":
         """Download one successful text-only automation result as Markdown."""
         auth_err = self._check_auth(request)
@@ -10684,7 +10790,7 @@ LIMIT 10001
         )
 
     async def _handle_job_output_download(self, request: "web.Request") -> "web.Response":
-        """Stream a ZIP for seven or more selected files across successful runs."""
+        """Stream complete selected run results as one owner-validated ZIP."""
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
@@ -10711,11 +10817,21 @@ LIMIT 10001
         entries = []
         unsupported = []
         total_bytes = 0
+        total_chart_bytes = 0
         from gateway.business_artifacts import get_artifact
 
+        seen_run_ids = set()
         for selection in selections:
             if not isinstance(selection, dict):
-                continue
+                return web.json_response(
+                    _openai_error("下载选择无效", code="invalid_job_download_selection"),
+                    status=400,
+                )
+            if "artifact_ids" in selection or "include_text" in selection:
+                return web.json_response(
+                    _openai_error("请按执行记录下载完整结果", code="invalid_job_download_selection"),
+                    status=400,
+                )
             try:
                 run_id = self._safe_cron_run_id(selection.get("run_id"))
                 record = self._cron_run_record_by_id(job, owner, run_id)
@@ -10727,6 +10843,12 @@ LIMIT 10001
                     _openai_error("部分执行记录不存在", code="job_run_not_found"),
                     status=404,
                 )
+            if run_id in seen_run_ids:
+                return web.json_response(
+                    _openai_error("执行记录不能重复选择", code="invalid_job_download_selection"),
+                    status=400,
+                )
+            seen_run_ids.add(run_id)
             if record.get("artifacts_expired"):
                 return web.json_response(
                     _openai_error("部分数据库自动化文件已超过 30 天保留期", code="job_artifacts_expired"),
@@ -10736,34 +10858,49 @@ LIMIT 10001
                 unsupported.append(run_id)
                 continue
 
-            allowed_ids = {str(item.get("id") or "") for item in record.get("artifacts") or []}
-            requested_ids = selection.get("artifact_ids")
-            for artifact_id in requested_ids if isinstance(requested_ids, list) else []:
-                artifact_id = str(artifact_id or "")
-                if artifact_id not in allowed_ids:
-                    return web.json_response(
-                        _openai_error("下载文件不属于所选执行记录", code="invalid_job_artifact_selection"),
-                        status=400,
-                    )
+            markdown = self._cron_run_markdown(job, record).encode("utf-8")
+            total_bytes += len(markdown)
+            entries.append((run_id, "result.md", None, markdown))
+
+            for item in record.get("artifacts") or []:
+                artifact_id = str(item.get("id") or "") if isinstance(item, dict) else ""
                 artifact = get_artifact(owner, artifact_id)
                 if artifact is None:
                     return web.json_response(
-                        _openai_error("所选文件不存在", code="job_artifact_not_found"),
+                        _openai_error("执行记录中的文件不存在", code="job_artifact_not_found"),
                         status=404,
                     )
-                size = max(0, int(artifact.get("bytes") or 0))
-                total_bytes += size
-                entries.append((run_id, str(artifact.get("filename") or "file"), artifact["path"], None))
-
-            if selection.get("include_text") is True:
-                if record.get("artifacts"):
+                source_path = Path(artifact["path"])
+                try:
+                    size = source_path.stat().st_size
+                except OSError:
                     return web.json_response(
-                        _openai_error("含源文件的执行记录不能重复生成 Markdown", code="invalid_job_text_selection"),
-                        status=400,
+                        _openai_error("执行记录中的文件不存在", code="job_artifact_not_found"),
+                        status=404,
                     )
-                markdown = self._cron_run_markdown(job, record).encode("utf-8")
-                total_bytes += len(markdown)
-                entries.append((run_id, "result.md", None, markdown))
+                total_bytes += size
+                entries.append((run_id, str(artifact.get("filename") or "file"), source_path, None))
+
+            charts = selection.get("charts")
+            if not isinstance(charts, list):
+                charts = []
+            expected_chart_count = len(self._cron_answer_chart_specs(record.get("content")))
+            if len(charts) != expected_chart_count:
+                return web.json_response(
+                    _openai_error("图表数量与执行结果不一致，请刷新后重试", code="job_chart_count_mismatch"),
+                    status=400,
+                )
+            try:
+                decoded_charts = [self._decode_job_chart_png(chart) for chart in charts]
+            except ValueError as exc:
+                return web.json_response(
+                    _openai_error(str(exc), code="invalid_job_chart"),
+                    status=400,
+                )
+            for filename, content in decoded_charts:
+                total_chart_bytes += len(content)
+                total_bytes += len(content)
+                entries.append((run_id, filename, None, content))
 
         if unsupported:
             return web.json_response(
@@ -10773,9 +10910,14 @@ LIMIT 10001
                 },
                 status=409,
             )
-        if len(entries) < 7 or len(entries) > 100 or total_bytes > 1024 * 1024 * 1024:
+        if (
+            not entries
+            or len(entries) > _JOB_DOWNLOAD_MAX_FILES
+            or total_chart_bytes > _JOB_DOWNLOAD_MAX_TOTAL_CHART_BYTES
+            or total_bytes > _JOB_DOWNLOAD_MAX_BYTES
+        ):
             return web.json_response(
-                _openai_error("ZIP 下载需选择 7 至 100 个文件，且总大小不超过 1 GB", code="job_download_size_invalid"),
+                _openai_error("完整结果最多包含 100 个文件、6 MB 图表和 1 GB 总内容", code="job_download_size_invalid"),
                 status=400,
             )
 

@@ -38,3 +38,11 @@ def test_oracle_runtime_guidance_prevents_quoted_lowercase_columns():
     assert "普通 Oracle 标识符不要加双引号" in guidance
     assert "DATE = DATE '2026-03-31'" in guidance
     assert '不要写成区分大小写的 "date"' in guidance
+
+
+def test_database_profile_only_exposes_query_to_agents():
+    assert APIServerAdapter._db_profile_mcp_tool_policy() == {
+        "include": ["query"],
+        "resources": False,
+        "prompts": False,
+    }

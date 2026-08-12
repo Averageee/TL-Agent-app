@@ -10,6 +10,7 @@ Covers:
 - Cron module unavailability (501 when _CRON_AVAILABLE is False)
 """
 
+import base64
 import io
 import logging
 import zipfile
@@ -1003,37 +1004,55 @@ class TestJobExecutionResults:
                     assert (await response.json())["error"]["code"] == "job_run_not_text_download"
 
     @pytest.mark.asyncio
-    async def test_zip_download_requires_seven_files_and_preserves_sources(self, adapter, tmp_path):
-        source_files = []
-        artifacts = []
-        for index in range(7):
-            path = tmp_path / f"source-{index}.txt"
-            path.write_text(f"source {index}", encoding="utf-8")
-            source_files.append(path)
-            artifacts.append({
-                "id": f"artifact-{index}",
-                "filename": path.name,
-                "download_url": f"/api/business-artifacts/artifact-{index}/download",
-                "bytes": path.stat().st_size,
-            })
+    async def test_complete_download_wraps_one_text_run_in_zip(self, adapter):
         record = {
             "id": "2026-08-06_09-07-56",
             "timestamp": "2026-08-06_09-07-56",
             "status": "completed",
-            "content": "done",
-            "prompt": "create files",
-            "artifacts": artifacts,
+            "content": "plain result",
+            "prompt": "write a summary",
+            "artifacts": [],
         }
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+            ), patch.object(
+                adapter, "_cron_run_record_by_id", return_value=record
+            ):
+                response = await cli.post(
+                    f"/api/jobs/{VALID_JOB_ID}/output/download",
+                    json={"items": [{"run_id": record["id"], "charts": []}]},
+                )
+                assert response.status == 200
+                assert response.content_type == "application/zip"
+                with zipfile.ZipFile(io.BytesIO(await response.read())) as archive:
+                    assert archive.namelist() == [f"{record['id']}/result.md"]
+                    assert "plain result" in archive.read(archive.namelist()[0]).decode("utf-8")
 
-        def get_artifact(_owner, artifact_id):
-            index = int(artifact_id.rsplit("-", 1)[1])
-            path = source_files[index]
-            return {
-                "id": artifact_id,
-                "filename": path.name,
-                "path": path,
-                "bytes": path.stat().st_size,
-            }
+    @pytest.mark.asyncio
+    async def test_complete_download_includes_markdown_artifact_and_chart(self, adapter, tmp_path):
+        source = tmp_path / "source.xlsx"
+        source.write_bytes(b"spreadsheet")
+        artifact = {"id": "artifact-owned", "filename": source.name, "bytes": source.stat().st_size}
+        record = {
+            "id": "2026-08-06_09-07-56",
+            "timestamp": "2026-08-06_09-07-56",
+            "status": "completed",
+            "content": """summary
+
+```echarts
+{"type":"bar","title":"产量","xAxis":["A"],"series":[{"name":"吨","data":[12]}]}
+```
+""",
+            "prompt": "create files",
+            "artifacts": [artifact],
+        }
+        png = b"\x89PNG\r\n\x1a\nchart"
+        chart = {
+            "filename": "产量.png",
+            "data_url": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
+        }
 
         app = _create_app(adapter)
         async with TestClient(TestServer(app)) as cli:
@@ -1042,29 +1061,123 @@ class TestJobExecutionResults:
             ), patch.object(
                 adapter, "_cron_run_record_by_id", return_value=record
             ), patch(
-                "gateway.business_artifacts.get_artifact", side_effect=get_artifact
+                "gateway.business_artifacts.get_artifact",
+                return_value={**artifact, "path": source},
             ):
-                six = await cli.post(
+                response = await cli.post(
                     f"/api/jobs/{VALID_JOB_ID}/output/download",
-                    json={"items": [{
-                        "run_id": record["id"],
-                        "artifact_ids": [item["id"] for item in artifacts[:6]],
-                    }]},
+                    json={"items": [{"run_id": record["id"], "charts": [chart]}]},
                 )
-                assert six.status == 400
+                assert response.status == 200
+                with zipfile.ZipFile(io.BytesIO(await response.read())) as archive:
+                    assert archive.namelist() == [
+                        f"{record['id']}/result.md",
+                        f"{record['id']}/source.xlsx",
+                        f"{record['id']}/产量.png",
+                    ]
+                    assert archive.read(f"{record['id']}/source.xlsx") == b"spreadsheet"
+                    assert archive.read(f"{record['id']}/产量.png") == png
 
-                seven = await cli.post(
+    @pytest.mark.asyncio
+    async def test_complete_download_rejects_missing_or_invalid_chart(self, adapter):
+        record = {
+            "id": "2026-08-06_09-07-56",
+            "timestamp": "2026-08-06_09-07-56",
+            "status": "completed",
+            "content": """```chart
+{"type":"pie","data":[{"name":"A","value":1},{"name":"B","value":2}]}
+```""",
+            "prompt": "chart",
+            "artifacts": [],
+        }
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+            ), patch.object(
+                adapter, "_cron_run_record_by_id", return_value=record
+            ):
+                missing = await cli.post(
+                    f"/api/jobs/{VALID_JOB_ID}/output/download",
+                    json={"items": [{"run_id": record["id"], "charts": []}]},
+                )
+                assert missing.status == 400
+                assert (await missing.json())["error"]["code"] == "job_chart_count_mismatch"
+
+                invalid = await cli.post(
+                    f"/api/jobs/{VALID_JOB_ID}/output/download",
+                    json={"items": [{"run_id": record["id"], "charts": [{
+                        "filename": "chart.png",
+                        "data_url": "data:image/png;base64," + base64.b64encode(b"not png").decode("ascii"),
+                    }]}]},
+                )
+                assert invalid.status == 400
+                assert (await invalid.json())["error"]["code"] == "invalid_job_chart"
+
+    @pytest.mark.asyncio
+    async def test_complete_download_rejects_legacy_file_selection(self, adapter):
+        record = {
+            "id": "2026-08-06_09-07-56",
+            "timestamp": "2026-08-06_09-07-56",
+            "status": "completed",
+            "content": "done",
+            "prompt": "create files",
+            "artifacts": [],
+        }
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+            ), patch.object(
+                adapter, "_cron_run_record_by_id", return_value=record
+            ):
+                response = await cli.post(
                     f"/api/jobs/{VALID_JOB_ID}/output/download",
                     json={"items": [{
                         "run_id": record["id"],
-                        "artifact_ids": [item["id"] for item in artifacts],
+                        "artifact_ids": ["foreign"],
+                        "charts": [],
                     }]},
                 )
-                assert seven.status == 200
-                assert seven.content_type == "application/zip"
-                with zipfile.ZipFile(io.BytesIO(await seven.read())) as archive:
-                    assert len(archive.namelist()) == 7
-                    assert archive.read(f"{record['id']}/source-0.txt") == b"source 0"
+                assert response.status == 400
+                assert (await response.json())["error"]["code"] == "invalid_job_download_selection"
+
+    @pytest.mark.asyncio
+    async def test_complete_download_rejects_failed_run(self, adapter):
+        record = {
+            "id": "2026-08-06_09-07-56",
+            "timestamp": "2026-08-06_09-07-56",
+            "status": "failed",
+            "content": "failed",
+            "prompt": "do work",
+            "artifacts": [],
+        }
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+            ), patch.object(
+                adapter, "_cron_run_record_by_id", return_value=record
+            ):
+                response = await cli.post(
+                    f"/api/jobs/{VALID_JOB_ID}/output/download",
+                    json={"items": [{"run_id": record["id"], "charts": []}]},
+                )
+                assert response.status == 409
+                assert (await response.json())["error"]["code"] == "job_runs_not_downloadable"
+
+    def test_chart_png_validation_rejects_invalid_base64_and_oversize(self, adapter):
+        with pytest.raises(ValueError, match="编码无效"):
+            adapter._decode_job_chart_png({
+                "filename": "chart.png",
+                "data_url": "data:image/png;base64,not-base64!",
+            })
+        oversized = b"\x89PNG\r\n\x1a\n" + b"x" * (2 * 1024 * 1024)
+        with pytest.raises(ValueError, match="超过 2 MB"):
+            adapter._decode_job_chart_png({
+                "filename": "chart.png",
+                "data_url": "data:image/png;base64," + base64.b64encode(oversized).decode("ascii"),
+            })
 
     def test_same_run_reuses_one_followup_session(self, adapter):
         class FakeSessionDB:
