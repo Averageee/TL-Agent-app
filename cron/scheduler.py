@@ -1468,6 +1468,34 @@ def run_job(job: dict) -> CronRunResult:
     # ---------------------------------------------------------------
     from run_agent import AIAgent
 
+    from gateway.automation_database import (
+        AutomationDatabaseError,
+        prepare_job_database_binding,
+    )
+
+    try:
+        database_binding = prepare_job_database_binding(job)
+    except AutomationDatabaseError as exc:
+        from cron.jobs import pause_job
+
+        pause_job(
+            job_id,
+            reason="自动化数据权限已变化，请编辑任务范围后手动恢复。",
+        )
+        message = str(exc.contract.get("error_message") or exc)
+        output = (
+            f"# Cron Job: {job_name} (FAILED)\n\n"
+            f"**Job ID:** {job_id}\n"
+            f"**Run Time:** {_hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+            f"## Error\n\n{message}\n"
+        )
+        return CronRunResult(
+            False,
+            output,
+            "",
+            _CronErrorText(message, exc.contract),
+        )
+
     # Initialize SQLite session store so cron job messages are persisted
     # and discoverable via session_search (same pattern as gateway/run.py).
     _session_db = None
@@ -1527,6 +1555,8 @@ def run_job(job: dict) -> CronRunResult:
     if prompt is None:
         logger.info("Job '%s': script produced no output, skipping AI call.", job_name)
         return CronRunResult(True, "", SILENT_MARKER, None)
+    if database_binding:
+        prompt = f"{prompt}\n\n{database_binding.preamble}"
     origin = _resolve_origin(job)
     # A scheduled task is a long-lived conversation. Every tick reuses the
     # same deterministic session so scheduled runs and later web follow-ups
@@ -1586,7 +1616,14 @@ def run_job(job: dict) -> CronRunResult:
         chat_id="",
         chat_name="",
         session_key=_owner,
+        db_scope=database_binding.session_scope() if database_binding else "",
     )
+    if database_binding:
+        # Initialize a mutable state object before copy_context() sends this
+        # run into the inactivity-monitor worker thread.
+        from gateway.db_scope_guard import database_run_failure
+
+        database_run_failure()
     _cron_delivery_vars = (
         "HERMES_CRON_AUTO_DELIVER_PLATFORM",
         "HERMES_CRON_AUTO_DELIVER_CHAT_ID",
@@ -1855,6 +1892,17 @@ def run_job(job: dict) -> CronRunResult:
             _capture_artifact_progress(event_type, tool_name, preview, args, **kwargs)
             observed_run.progress(event_type, tool_name, kwargs.get("result"))
 
+        enabled_toolsets = _resolve_cron_enabled_toolsets(job, _cfg)
+        if database_binding:
+            required_database_toolsets = [*database_binding.toolsets, "artifacts"]
+            if enabled_toolsets is None:
+                enabled_toolsets = required_database_toolsets
+            else:
+                enabled_toolsets = list(enabled_toolsets)
+                for toolset in required_database_toolsets:
+                    if toolset not in enabled_toolsets:
+                        enabled_toolsets.append(toolset)
+
         agent = AIAgent(
             model=model,
             api_key=runtime.get("api_key"),
@@ -1873,7 +1921,7 @@ def run_job(job: dict) -> CronRunResult:
             providers_order=pr.get("order"),
             provider_sort=pr.get("sort"),
             openrouter_min_coding_score=(_cfg.get("openrouter") or {}).get("min_coding_score"),
-            enabled_toolsets=_resolve_cron_enabled_toolsets(job, _cfg),
+            enabled_toolsets=enabled_toolsets,
             disabled_toolsets=_resolve_cron_disabled_toolsets(_cfg),
             quiet_mode=True,
             # Cron jobs should always inherit the user's SOUL.md identity from
@@ -1992,6 +2040,18 @@ def run_job(job: dict) -> CronRunResult:
             raise RuntimeError(
                 f"agent.run_conversation returned {type(result).__name__} instead of dict: {result!r}"
             )
+
+        if database_binding:
+            from gateway.db_scope_guard import database_run_failure
+
+            database_failure = database_run_failure()
+            if database_failure:
+                from gateway.business_artifacts import delete_artifact
+
+                for artifact in captured_artifacts:
+                    delete_artifact(_owner, str(artifact.get("id") or ""))
+                captured_artifacts.clear()
+                raise AutomationDatabaseError(database_failure)
 
         # If the agent itself reported failure (e.g. all retries exhausted on
         # API errors, model abort, mid-run interrupt), do not silently mark the

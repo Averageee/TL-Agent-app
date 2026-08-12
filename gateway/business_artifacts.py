@@ -913,6 +913,30 @@ def get_artifact(owner: str, artifact_id: str) -> Dict[str, Any] | None:
         return None
 
 
+def delete_artifact(owner: str, artifact_id: str) -> bool:
+    """Delete one owned artifact, its preview and manifest."""
+    artifact = get_artifact(owner, artifact_id)
+    if artifact is None:
+        return False
+    owner_root = _owner_root(owner).resolve()
+    targets = [
+        Path(artifact["path"]).resolve(),
+        (owner_root / f"{artifact_id}.json").resolve(),
+    ]
+    preview_path = artifact.get("preview_path")
+    if preview_path:
+        targets.append(Path(preview_path).resolve())
+    deleted = False
+    for target in targets:
+        target.relative_to(owner_root)
+        try:
+            target.unlink()
+            deleted = True
+        except FileNotFoundError:
+            continue
+    return deleted
+
+
 def bundle_artifacts(
     owner: str,
     artifacts: Iterable[Dict[str, Any]],

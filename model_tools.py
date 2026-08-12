@@ -1171,6 +1171,22 @@ def handle_function_call(
                     pass
         duration_ms = int((time.monotonic() - _dispatch_start) * 1000)
 
+        # Automation database runs have one cumulative row budget across all
+        # selected profiles. Replace an over-budget MCP result before it can
+        # reach the model or be turned into a partial output artifact.
+        try:
+            from gateway.db_scope_guard import record_database_tool_result
+
+            database_result_override = record_database_tool_result(function_name, result)
+            if database_result_override is not None:
+                result = database_result_override
+        except Exception as _db_result_err:
+            logger.error("database result guard failed closed: %s", _db_result_err, exc_info=True)
+            result = json.dumps(
+                {"error": "数据库读取结果校验异常，本次查询已拒绝。"},
+                ensure_ascii=False,
+            )
+
         _emit_post_tool_call_hook(
             function_name=function_name,
             function_args=function_args,

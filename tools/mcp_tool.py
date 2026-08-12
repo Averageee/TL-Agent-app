@@ -2903,7 +2903,11 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                     )
                     if recovered is not None:
                         return recovered
-                    _bump_server_error(server_name)
+                    # A structured tools/call error is a response from the MCP
+                    # server, so the transport is reachable. SQL syntax,
+                    # permission, validation, and other tool-level failures
+                    # must not open the server circuit breaker.
+                    _reset_server_error(server_name)
                 else:
                     _reset_server_error(server_name)  # success — reset
             except (json.JSONDecodeError, TypeError):
@@ -2937,7 +2941,13 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             if recovered is not None:
                 return recovered
 
-            _bump_server_error(server_name)
+            # MCP SDKs may raise McpError for an application error returned by
+            # the remote tool. That still proves the server is reachable; only
+            # transport/session failures belong in the reachability breaker.
+            if "error executing tool" in _exc_str(exc).lower():
+                _reset_server_error(server_name)
+            else:
+                _bump_server_error(server_name)
             logger.error(
                 "MCP tool %s/%s call failed: %s",
                 server_name, tool_name, exc,

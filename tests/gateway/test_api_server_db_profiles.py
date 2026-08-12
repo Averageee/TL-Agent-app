@@ -29,3 +29,12 @@ def test_oracle_schema_query_uses_typed_null_placeholders():
 def test_oracle_schema_null_placeholders_are_normalized():
     assert APIServerAdapter._normalize_oracle_schema_placeholder("NULL") == ""
     assert APIServerAdapter._normalize_oracle_schema_placeholder("value") == "value"
+
+
+def test_oracle_runtime_guidance_prevents_quoted_lowercase_columns():
+    guidance = APIServerAdapter._oracle_runtime_query_guidance()
+
+    assert "WHERE 1 = 0" in guidance
+    assert "普通 Oracle 标识符不要加双引号" in guidance
+    assert "DATE = DATE '2026-03-31'" in guidance
+    assert '不要写成区分大小写的 "date"' in guidance

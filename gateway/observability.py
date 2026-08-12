@@ -25,6 +25,7 @@ _SENSITIVE_KEY = re.compile(
     r"(?:api[_-]?key|authorization|cookie|credential|password|passwd|secret|session[_-]?key|token)",
     re.IGNORECASE,
 )
+_TOKEN_COUNTER_KEY = re.compile(r"(?:^|_)(?:tokens?|token_count)$", re.IGNORECASE)
 _SECRET_PATTERNS = (
     (re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), "[REDACTED_AUTH]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"), "[REDACTED_API_KEY]"),
@@ -141,7 +142,16 @@ def redact_trace_value(value: Any, *, depth: int = 0) -> Any:
                 result["_truncated"] = "[TRUNCATED_ITEMS]"
                 break
             key_text = str(key)
-            result[key_text] = "[REDACTED]" if _SENSITIVE_KEY.search(key_text) else redact_trace_value(item, depth=depth + 1)
+            is_numeric_counter = (
+                bool(_TOKEN_COUNTER_KEY.search(key_text))
+                and isinstance(item, (int, float))
+                and not isinstance(item, bool)
+            )
+            result[key_text] = (
+                "[REDACTED]"
+                if _SENSITIVE_KEY.search(key_text) and not is_numeric_counter
+                else redact_trace_value(item, depth=depth + 1)
+            )
         return result
     if isinstance(value, (list, tuple, set)):
         items = list(value)
@@ -1093,6 +1103,13 @@ def _trace_timestamp(value: Any) -> Optional[float]:
         return None
 
 
+def _trace_token_count(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _trace_project_id(trace_url: str) -> str:
     match = re.search(r"/projects/p/([0-9a-fA-F-]{36})(?:/|$)", str(trace_url or ""))
     if not match or not _is_uuid(match.group(1)):
@@ -1132,6 +1149,17 @@ def _serialize_langsmith_run(run: Any) -> Dict[str, Any]:
     tags = [str(item)[:120] for item in list(getattr(run, "tags", None) or [])[:50]]
     status = getattr(run, "status", "")
     status = str(getattr(status, "value", status) or "")
+    outputs = compact_trace_value(getattr(run, "outputs", None))
+    usage = outputs.get("usage") if isinstance(outputs, Mapping) and isinstance(outputs.get("usage"), Mapping) else {}
+    input_tokens = _trace_token_count(
+        getattr(run, "prompt_tokens", 0) or usage.get("input_tokens") or usage.get("prompt_tokens")
+    )
+    output_tokens = _trace_token_count(
+        getattr(run, "completion_tokens", 0) or usage.get("output_tokens") or usage.get("completion_tokens")
+    )
+    total_tokens = _trace_token_count(getattr(run, "total_tokens", 0) or usage.get("total_tokens"))
+    if not total_tokens:
+        total_tokens = input_tokens + output_tokens
     return {
         "id": str(getattr(run, "id", "") or ""),
         "parent_run_id": parent_id,
@@ -1141,11 +1169,11 @@ def _serialize_langsmith_run(run: Any) -> Dict[str, Any]:
         "started_at": started_at,
         "completed_at": completed_at,
         "duration_ms": duration_ms,
-        "input_tokens": max(0, int(getattr(run, "prompt_tokens", 0) or 0)),
-        "output_tokens": max(0, int(getattr(run, "completion_tokens", 0) or 0)),
-        "total_tokens": max(0, int(getattr(run, "total_tokens", 0) or 0)),
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": total_tokens,
         "inputs": compact_trace_value(getattr(run, "inputs", None)),
-        "outputs": compact_trace_value(getattr(run, "outputs", None)),
+        "outputs": outputs,
         "error": compact_trace_value(getattr(run, "error", None)),
         "tags": tags,
         "is_root": bool(getattr(run, "is_root", False)),
@@ -1164,6 +1192,17 @@ def _add_trace_depth(nodes: List[Dict[str, Any]]) -> None:
             depth += 1
             parent_id = node_map[parent_id].get("parent_run_id")
         node["depth"] = depth
+
+
+def _apply_local_root_usage(nodes: List[Dict[str, Any]], local_run: Mapping[str, Any]) -> None:
+    if not nodes:
+        return
+    root = next((node for node in nodes if node.get("is_root")), nodes[0])
+    for key in ("input_tokens", "output_tokens", "total_tokens"):
+        if not _trace_token_count(root.get(key)):
+            root[key] = _trace_token_count(local_run.get(key))
+    if not _trace_token_count(root.get("total_tokens")):
+        root["total_tokens"] = _trace_token_count(root.get("input_tokens")) + _trace_token_count(root.get("output_tokens"))
 
 
 async def fetch_langsmith_trace(local_run: Mapping[str, Any], *, timeout_seconds: float = 8.0) -> Dict[str, Any]:
@@ -1205,6 +1244,7 @@ async def fetch_langsmith_trace(local_run: Mapping[str, Any], *, timeout_seconds
         raise LookupError("LangSmith Trace 不存在或已过期")
     nodes.sort(key=lambda item: (item.get("dotted_order") or "", item.get("started_at") or 0))
     _add_trace_depth(nodes)
+    _apply_local_root_usage(nodes, local_run)
     return {
         "run_id": str(local_run.get("run_id") or ""),
         "trace_id": trace_id,

@@ -3524,6 +3524,15 @@ FETCH FIRST 10001 ROWS ONLY
     def _normalize_oracle_schema_placeholder(value: str) -> str:
         return "" if value == "NULL" else value
 
+    @staticmethod
+    def _oracle_runtime_query_guidance() -> str:
+        return (
+            "  Oracle 查询前先对授权表执行 SELECT * FROM <Schema.表> WHERE 1 = 0，"
+            "用返回表头确认真实列名；普通 Oracle 标识符不要加双引号，"
+            "日期条件使用 DATE 'YYYY-MM-DD'。例如 DATE = DATE '2026-03-31'，"
+            "不要写成区分大小写的 \"date\"。"
+        )
+
     def _sync_db_profile_mcp(self, profile: Dict[str, Any]) -> str:
         """物化服务器连接对应的固定二进制 stdio MCP；密码仅从凭据池读取。"""
         from hermes_cli.config import read_raw_config, save_config
@@ -3771,6 +3780,30 @@ FETCH FIRST 10001 ROWS ONLY
             )
         try:
             self._write_web_database_profiles([p for p in profiles if p["id"] != profile_id])
+            users = self._load_web_users()
+            users_changed = False
+            for web_user in users:
+                current_scopes = list(web_user.get("automation_database_scopes") or [])
+                next_scopes = [
+                    scope for scope in current_scopes
+                    if str(scope.get("profile_id") or "") != profile_id
+                ]
+                if next_scopes != current_scopes:
+                    web_user["automation_database_scopes"] = next_scopes
+                    web_user["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    users_changed = True
+            if users_changed:
+                self._write_web_users(users)
+            for job in _cron_list(include_disabled=True) if _CRON_AVAILABLE else []:
+                if any(
+                    str(scope.get("profile_id") or "") == profile_id
+                    for scope in job.get("database_scopes") or []
+                    if isinstance(scope, dict)
+                ):
+                    _cron_pause(
+                        str(job.get("id") or ""),
+                        reason="任务使用的数据库连接已删除，请编辑任务范围后手动恢复。",
+                    )
             self._remove_db_profile_mcp(profile_id)
             self._delete_db_profile_password(profile_id)
             await self._reload_skill_database_mcps()
@@ -4329,6 +4362,11 @@ LIMIT 10001
             "created_at": str(raw.get("created_at") or ""),
             "updated_at": str(raw.get("updated_at") or ""),
         }
+        from gateway.automation_database import normalize_database_scopes
+
+        user["automation_database_scopes"] = normalize_database_scopes(
+            raw.get("automation_database_scopes")
+        )
         password_hash = str(raw.get("password_hash") or "").strip()
         if password_hash:
             user["password_hash"] = password_hash
@@ -4663,6 +4701,15 @@ LIMIT 10001
         user = self._normalize_web_user_record(body)
         if user is None:
             return web.json_response(_openai_error("工号或姓名格式不正确", code="invalid_user"), status=400)
+        profile_ids = {profile["id"] for profile in self._read_web_database_profiles()}
+        if any(
+            scope.get("profile_id") not in profile_ids
+            for scope in user.get("automation_database_scopes") or []
+        ):
+            return web.json_response(
+                _openai_error("自动化数据权限包含不存在的数据库连接", code="invalid_automation_database_scope"),
+                status=400,
+            )
         password = str(body.get("password") or "")
         password_err = self._validate_web_password(password)
         if password_err:
@@ -4690,14 +4737,25 @@ LIMIT 10001
         body, err = await self._read_json_body(request)
         if err:
             return err
-        body["employee_id"] = employee_id
-        updated = self._normalize_web_user_record(body)
-        if updated is None:
-            return web.json_response(_openai_error("用户资料格式不正确", code="invalid_user"), status=400)
         users = self._load_web_users()
         current = next((item for item in users if item["employee_id"] == employee_id), None)
         if current is None:
             return web.json_response(_openai_error("用户不存在", code="not_found"), status=404)
+        if "automation_database_scopes" not in body:
+            body["automation_database_scopes"] = current.get("automation_database_scopes") or []
+        body["employee_id"] = employee_id
+        updated = self._normalize_web_user_record(body)
+        if updated is None:
+            return web.json_response(_openai_error("用户资料格式不正确", code="invalid_user"), status=400)
+        profile_ids = {profile["id"] for profile in self._read_web_database_profiles()}
+        if any(
+            scope.get("profile_id") not in profile_ids
+            for scope in updated.get("automation_database_scopes") or []
+        ):
+            return web.json_response(
+                _openai_error("自动化数据权限包含不存在的数据库连接", code="invalid_automation_database_scope"),
+                status=400,
+            )
         if employee_id == admin and not updated["enabled"]:
             return web.json_response(_openai_error("不能停用当前管理员账号", code="cannot_disable_self"), status=409)
         updated["created_at"] = current["created_at"]
@@ -4718,6 +4776,25 @@ LIMIT 10001
                     status=500,
                 )
         self._write_web_users([updated if item["employee_id"] == employee_id else item for item in users])
+        from gateway.automation_database import scopes_are_subset
+
+        if not scopes_are_subset(
+            current.get("automation_database_scopes"),
+            updated.get("automation_database_scopes"),
+        ):
+            for job in _cron_list(include_disabled=True) if _CRON_AVAILABLE else []:
+                if (
+                    str(job.get("owner") or "") == employee_id
+                    and job.get("database_scopes")
+                    and not scopes_are_subset(
+                        job.get("database_scopes"),
+                        updated.get("automation_database_scopes"),
+                    )
+                ):
+                    _cron_pause(
+                        str(job.get("id") or ""),
+                        reason="管理员已调整自动化数据权限，请编辑任务范围后手动恢复。",
+                    )
         if not updated["enabled"]:
             self._delete_web_sessions(employee_id=employee_id)
         logger.info("[api_server] web user %s updated by %s", employee_id, admin)
@@ -9560,10 +9637,41 @@ LIMIT 10001
         "prompt",
         "active_from",
         "active_until",
+        "database_scopes",
     }
     _MAX_NAME_LENGTH = 200
     _MAX_PROMPT_LENGTH = 5000
     _MIN_JOB_INTERVAL_MINUTES = 30
+
+    @staticmethod
+    def _job_database_scopes_or_error(owner: str, value: Any) -> tuple[List[Dict[str, Any]], Optional["web.Response"]]:
+        from gateway.automation_database import (
+            invalid_scope_contract,
+            normalize_database_scopes,
+            scopes_are_subset,
+            user_database_scopes,
+        )
+
+        if value is not None and not isinstance(value, list):
+            contract = invalid_scope_contract()
+            return [], _public_run_error_response(contract, status=400)
+        scopes = normalize_database_scopes(value)
+        if not scopes_are_subset(scopes, user_database_scopes(owner)):
+            contract = invalid_scope_contract()
+            return [], _public_run_error_response(contract, status=403)
+        return scopes, None
+
+    async def _handle_job_database_options(self, request: "web.Request") -> "web.Response":
+        """GET /api/jobs/database-options - current user's explicit DB grants."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        owner, owner_err = self._job_owner_or_error(request)
+        if owner_err is not None:
+            return owner_err
+        from gateway.automation_database import database_options_for_user
+
+        return web.json_response({"object": "list", "data": database_options_for_user(owner)})
 
     @staticmethod
     def _check_jobs_available() -> Optional["web.Response"]:
@@ -9737,11 +9845,26 @@ LIMIT 10001
                 loaded = json.loads(artifacts_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, list):
                     artifact_items = loaded
-        artifacts = (
-            self._owned_cron_run_artifacts(owner, artifact_items)
-            if raw_status == "completed"
-            else []
-        )
+        artifacts_expired = False
+        if job.get("database_scopes"):
+            from gateway.automation_database import AUTOMATION_DATABASE_ARTIFACT_RETENTION_DAYS
+
+            retention_seconds = AUTOMATION_DATABASE_ARTIFACT_RETENTION_DAYS * 24 * 60 * 60
+            artifacts_expired = time.time() - output_file.stat().st_mtime >= retention_seconds
+        if artifacts_expired:
+            from gateway.business_artifacts import delete_artifact
+
+            for item in artifact_items:
+                artifact_id = str(item.get("id") or "") if isinstance(item, dict) else ""
+                if artifact_id:
+                    delete_artifact(owner, artifact_id)
+            artifacts = []
+        else:
+            artifacts = (
+                self._owned_cron_run_artifacts(owner, artifact_items)
+                if raw_status == "completed"
+                else []
+            )
         result = str(metadata.get("result") or "").strip()
         if not result:
             result = self._legacy_cron_result(document, raw_status)
@@ -9753,8 +9876,13 @@ LIMIT 10001
             "content": result,
             "prompt": prompt,
             "artifacts": artifacts,
-            "downloadable": raw_status == "completed",
-            "file_count": len(artifacts) if artifacts else (1 if raw_status == "completed" else 0),
+            "artifacts_expired": artifacts_expired,
+            "downloadable": raw_status == "completed" and not artifacts_expired,
+            "file_count": (
+                0
+                if artifacts_expired
+                else (len(artifacts) if artifacts else (1 if raw_status == "completed" else 0))
+            ),
             "source_run_id": str(metadata.get("source_run_id") or ""),
         }
 
@@ -9771,9 +9899,11 @@ LIMIT 10001
         records = []
         if not output_dir.exists():
             return records
-        for output_file in sorted(output_dir.glob("*.md"), reverse=True)[:limit]:
+        for output_file in sorted(output_dir.glob("*.md"), reverse=True):
             try:
-                records.append(self._cron_run_record(job, owner, output_file))
+                record = self._cron_run_record(job, owner, output_file)
+                if len(records) < limit:
+                    records.append(record)
             except (OSError, TypeError, ValueError, json.JSONDecodeError):
                 logger.warning(
                     "[api_server] skipped unreadable cron output %s",
@@ -10194,6 +10324,12 @@ LIMIT 10001
             owner, owner_err = self._job_owner_or_error(request)
             if owner_err is not None:
                 return owner_err
+            database_scopes, database_err = self._job_database_scopes_or_error(
+                owner,
+                body.get("database_scopes"),
+            )
+            if database_err is not None:
+                return database_err
             kwargs = {
                 "prompt": prompt,
                 "schedule": schedule,
@@ -10201,6 +10337,7 @@ LIMIT 10001
                 "deliver": deliver,
                 "owner": owner,
                 "origin": self._cron_origin_from_request(request),
+                "database_scopes": database_scopes,
             }
             if skills:
                 kwargs["skills"] = skills
@@ -10315,6 +10452,14 @@ LIMIT 10001
                 scan_error = _scan_cron_prompt(sanitized["prompt"])
                 if scan_error:
                     return web.json_response({"error": scan_error}, status=400)
+            if "database_scopes" in sanitized:
+                database_scopes, database_err = self._job_database_scopes_or_error(
+                    str(existing.get("owner") or ""),
+                    sanitized.get("database_scopes"),
+                )
+                if database_err is not None:
+                    return database_err
+                sanitized["database_scopes"] = database_scopes
             job = _cron_update(job_id, sanitized)
             if not job:
                 return web.json_response({"error": "Job not found"}, status=404)
@@ -10420,6 +10565,15 @@ LIMIT 10001
         if owner_err is not None:
             return owner_err
         try:
+            existing = _cron_get(job_id)
+            if not existing:
+                return web.json_response({"error": "Job not found"}, status=404)
+            from gateway.automation_database import AutomationDatabaseError, prepare_job_database_binding
+
+            try:
+                prepare_job_database_binding(existing)
+            except AutomationDatabaseError as exc:
+                return _public_run_error_response(exc.contract, status=409)
             job = _cron_resume(job_id)
             if not job:
                 return web.json_response({"error": "Job not found"}, status=404)
@@ -10508,6 +10662,11 @@ LIMIT 10001
                 _openai_error("执行记录不存在", code="job_run_not_found"),
                 status=404,
             )
+        if record.get("artifacts_expired"):
+            return web.json_response(
+                _openai_error("数据库自动化文件已超过 30 天保留期", code="job_artifacts_expired"),
+                status=410,
+            )
         if record.get("status") != "completed" or record.get("artifacts"):
             return web.json_response(
                 _openai_error("该执行结果不能作为纯文字下载", code="job_run_not_text_download"),
@@ -10567,6 +10726,11 @@ LIMIT 10001
                 return web.json_response(
                     _openai_error("部分执行记录不存在", code="job_run_not_found"),
                     status=404,
+                )
+            if record.get("artifacts_expired"):
+                return web.json_response(
+                    _openai_error("部分数据库自动化文件已超过 30 天保留期", code="job_artifacts_expired"),
+                    status=410,
                 )
             if record.get("status") != "completed":
                 unsupported.append(run_id)
@@ -10691,6 +10855,14 @@ LIMIT 10001
         if not job:
             return web.json_response({"error": "Job not found"}, status=404)
 
+        from gateway.automation_database import AutomationDatabaseError, prepare_job_database_binding
+
+        try:
+            database_binding = prepare_job_database_binding(job)
+        except AutomationDatabaseError as exc:
+            _cron_pause(job_id, reason="自动化数据权限已变化，请编辑任务范围后手动恢复。")
+            return _public_run_error_response(exc.contract, status=409)
+
         # 与 /v1/runs 共用并发上限,避免 run-now 把资源占满。
         if len(self._run_streams) >= self._MAX_CONCURRENT_RUNS:
             return _public_run_error_response(
@@ -10776,6 +10948,7 @@ LIMIT 10001
                     tool_start_callback=observed_run.tool_started,
                     tool_complete_callback=observed_run.tool_completed,
                     gateway_session_key=owner_key or None,
+                    toolsets=database_binding.toolsets if database_binding else None,
                 )
                 self._active_run_agents[run_id] = agent
 
@@ -10807,6 +10980,8 @@ LIMIT 10001
                         return {"failed": True, "error": f"build prompt failed: {exc}"}, {}
                     if not built:
                         return {"final_response": "（脚本无输出，本次跳过执行）"}, {}
+                    if database_binding:
+                        built = f"{built}\n\n{database_binding.preamble}"
 
                     approval_token = None
                     session_tokens = []
@@ -10817,6 +10992,7 @@ LIMIT 10001
                             platform="api_server",
                             session_key=owner_key,
                             user_id=owner_key,
+                            db_scope=database_binding.session_scope() if database_binding else "",
                         )
                         # 「立即运行」是用户本人手动触发、在前端实时盯着的操作,且未接入
                         # 交互式审批 UI。经用户明确授权(2026-06-22),给这一次运行开启
@@ -10831,6 +11007,22 @@ LIMIT 10001
                             task_id=session_id,
                             persist_user_message=str(job.get("prompt") or built),
                         )
+                        if database_binding:
+                            from gateway.db_scope_guard import database_run_failure
+
+                            database_failure = database_run_failure()
+                            if database_failure:
+                                from gateway.business_artifacts import delete_artifact
+
+                                for artifact in list(
+                                    self._run_statuses.get(run_id, {}).get("artifacts") or []
+                                ):
+                                    delete_artifact(owner_key, str(artifact.get("id") or ""))
+                                self._run_statuses.get(run_id, {})["artifacts"] = []
+                                return {
+                                    "failed": True,
+                                    "automation_database_contract": database_failure,
+                                }, {}
                         return run_result, {
                             "input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
                             "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
@@ -10857,8 +11049,11 @@ LIMIT 10001
 
                 result, usage = await asyncio.get_running_loop().run_in_executor(None, _run_sync)
                 if isinstance(result, dict) and result.get("failed"):
+                    database_contract = result.get("automation_database_contract")
                     failure = _public_run_failure_fields(
-                        build_run_error_from_result(result, run_id=run_id)
+                        database_contract
+                        if isinstance(database_contract, dict)
+                        else build_run_error_from_result(result, run_id=run_id)
                     )
                     failed_error = failure["error_message"]
                 else:
@@ -11779,6 +11974,7 @@ LIMIT 10001
             elif db_type == "sqlite":
                 scope = f"只读 SQLite 文件 {profile.get('database_path') or ''}；可访问已勾选的表"
             elif db_type == "oracle":
+                lines.append(self._oracle_runtime_query_guidance())
                 scope = "可访问该 Oracle 连接内账号获权且已勾选的 Schema/表"
             else:
                 scope = f"连接数据库 {default_database}；可访问该库内账号获权的所有 Schema/表"
@@ -12919,6 +13115,7 @@ LIMIT 10001
             self._app.router.add_get("/v1/responses/{response_id}", self._handle_get_response)
             self._app.router.add_delete("/v1/responses/{response_id}", self._handle_delete_response)
             # Cron jobs management API
+            self._app.router.add_get("/api/jobs/database-options", self._handle_job_database_options)
             self._app.router.add_get("/api/jobs", self._handle_list_jobs)
             self._app.router.add_post("/api/jobs", self._handle_create_job)
             self._app.router.add_get("/api/jobs/{job_id}", self._handle_get_job)

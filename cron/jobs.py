@@ -540,6 +540,7 @@ def create_job(
     no_agent: bool = False,
     active_from: Optional[str] = None,
     active_until: Optional[str] = None,
+    database_scopes: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Create a new cron job.
@@ -586,6 +587,7 @@ def create_job(
                 watchdogs and periodic alerts that don't need LLM reasoning.
         active_from: Optional YYYY-MM-DD lower bound for scheduled execution.
         active_until: Optional YYYY-MM-DD upper bound for scheduled execution.
+        database_scopes: Optional server-validated explicit database table allowlist.
 
     Returns:
         The created job dict
@@ -620,6 +622,9 @@ def create_job(
     normalized_toolsets = normalized_toolsets or None
     normalized_workdir = _normalize_workdir(workdir)
     normalized_no_agent = bool(no_agent)
+    from gateway.automation_database import normalize_database_scopes
+
+    normalized_database_scopes = normalize_database_scopes(database_scopes)
 
     # no_agent jobs are meaningless without a script — the script IS the job.
     # Surface this as a clear ValueError at create time so bad configs never
@@ -680,6 +685,7 @@ def create_job(
         "workdir": normalized_workdir,
         "active_from": active_from,
         "active_until": active_until,
+        "database_scopes": normalized_database_scopes,
     }
 
     jobs = load_jobs()

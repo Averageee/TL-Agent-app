@@ -271,6 +271,44 @@ def test_call_tool_handler_reconnects_when_tool_returns_database_eof(
         mcp_tool._server_error_counts.pop("db-profile-oracle", None)
 
 
+def test_database_tool_errors_do_not_open_server_circuit_breaker(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    from tools import mcp_tool
+    from tools.mcp_tool import _make_tool_handler
+
+    server, _reconnect_flag = _install_stub_server("db-profile-oracle")
+    mcp_tool._servers["db-profile-oracle"] = server
+    mcp_tool._server_error_counts.pop("db-profile-oracle", None)
+
+    async def _oracle_invalid_identifier(*args, **kwargs):
+        result = MagicMock()
+        result.isError = True
+        result.structuredContent = None
+        result.content = [MagicMock(
+            text='query execution failed: ORA-00904: "date": invalid identifier'
+        )]
+        return result
+
+    server.session.call_tool = _oracle_invalid_identifier
+
+    try:
+        handler = _make_tool_handler("db-profile-oracle", "query", 10.0)
+        for _ in range(4):
+            parsed = json.loads(handler({
+                "database": "oracle",
+                "query": 'SELECT * FROM water_prod_quality_data WHERE "date" IS NOT NULL',
+            }))
+            assert "ORA-00904" in parsed.get("error", "")
+        assert mcp_tool._server_error_counts.get("db-profile-oracle", 0) == 0
+    finally:
+        mcp_tool._servers.pop("db-profile-oracle", None)
+        mcp_tool._server_error_counts.pop("db-profile-oracle", None)
+        mcp_tool._server_breaker_opened_at.pop("db-profile-oracle", None)
+
+
 def test_session_expired_handler_returns_none_without_loop(monkeypatch):
     """Defensive: if the MCP loop isn't running (cold start / shutdown
     race), the handler must fall through cleanly instead of hanging

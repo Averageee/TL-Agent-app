@@ -58,11 +58,19 @@ def _finish(store, run_id, entrypoint, status, now):
 def test_trace_redacts_credentials_and_required_pii():
     value = observability.redact_trace_value({
         "authorization": "Bearer top-secret-token",
+        "access_token": "secret-access-token",
+        "input_tokens": 120,
+        "output_tokens": 30,
+        "total_tokens": 150,
         "message": "联系 13800138000 / test@example.com，证件 110101199003071234",
         "nested": {"api_key": "sk-secret-secret-secret"},
     })
 
     assert value["authorization"] == "[REDACTED]"
+    assert value["access_token"] == "[REDACTED]"
+    assert value["input_tokens"] == 120
+    assert value["output_tokens"] == 30
+    assert value["total_tokens"] == 150
     assert value["nested"]["api_key"] == "[REDACTED]"
     assert "13800138000" not in value["message"]
     assert "test@example.com" not in value["message"]
@@ -79,11 +87,14 @@ def test_cloud_trace_serialization_redacts_and_bounds_detail_values():
         start_time=datetime.fromtimestamp(100, tz=timezone.utc),
         end_time=datetime.fromtimestamp(102, tz=timezone.utc),
         latency_seconds=2,
-        prompt_tokens=10,
-        completion_tokens=5,
-        total_tokens=15,
+        prompt_tokens=0,
+        completion_tokens=0,
+        total_tokens=0,
         inputs={"authorization": "Bearer top-secret-token", "prompt": "x" * 25_000},
-        outputs={"email": "test@example.com"},
+        outputs={
+            "email": "test@example.com",
+            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        },
         error=None,
         tags=["tool"],
         is_root=False,
@@ -95,7 +106,26 @@ def test_cloud_trace_serialization_redacts_and_bounds_detail_values():
     assert value["inputs"]["authorization"] == "[REDACTED]"
     assert len(value["inputs"]["prompt"]) < 21_000
     assert "test@example.com" not in value["outputs"]["email"]
+    assert value["outputs"]["usage"]["total_tokens"] == 15
+    assert value["total_tokens"] == 15
     assert value["duration_ms"] == 2000
+
+
+def test_local_root_usage_recovers_historical_redacted_cloud_counts():
+    nodes = [
+        {"id": "root", "is_root": True, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        {"id": "tool", "is_root": False, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+    ]
+
+    observability._apply_local_root_usage(
+        nodes,
+        {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150},
+    )
+
+    assert nodes[0]["input_tokens"] == 120
+    assert nodes[0]["output_tokens"] == 30
+    assert nodes[0]["total_tokens"] == 150
+    assert nodes[1]["total_tokens"] == 0
 
 
 @pytest.mark.parametrize("entrypoint", ["conversation", "run_now", "scheduled"])
