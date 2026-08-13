@@ -9940,6 +9940,31 @@ LIMIT 10001
             return None
         return self._cron_run_record(job, owner, output_file)
 
+    @staticmethod
+    def _cron_run_artifact_ids(output_file: Path) -> List[str]:
+        """Read the run-owned artifact ids without filtering by run status."""
+        artifact_items: Any = []
+        metadata_path = output_file.with_suffix(".run.json")
+        if metadata_path.is_file():
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if isinstance(metadata, dict):
+                artifact_items = metadata.get("artifacts")
+        if not isinstance(artifact_items, list):
+            artifact_items = []
+            artifacts_path = output_file.with_suffix(".artifacts.json")
+            if artifacts_path.is_file():
+                loaded = json.loads(artifacts_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    artifact_items = loaded
+        artifact_ids = []
+        seen = set()
+        for item in artifact_items:
+            artifact_id = str(item.get("id") or "") if isinstance(item, dict) else ""
+            if artifact_id and artifact_id not in seen:
+                artifact_ids.append(artifact_id)
+                seen.add(artifact_id)
+        return artifact_ids
+
     def _read_web_conversation_tasks(self, user: str) -> List[Dict[str, Any]]:
         path = self._web_conv_path(user)
         if not path.exists():
@@ -10640,6 +10665,141 @@ LIMIT 10001
             )
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as e:
             return web.json_response({"error": str(e)}, status=500)
+
+    async def _handle_job_run_delete(self, request: "web.Request") -> "web.Response":
+        """Delete one or more terminal automation executions and owned data."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        cron_err = self._check_jobs_available()
+        if cron_err:
+            return cron_err
+        job_id, id_err = self._check_job_id(request)
+        if id_err:
+            return id_err
+        owner, owner_err = self._check_job_owned(request, job_id)
+        if owner_err is not None:
+            return owner_err
+        body, body_err = await self._read_json_body(request)
+        if body_err:
+            return body_err
+        raw_run_ids = body.get("run_ids") if isinstance(body, dict) else None
+        if not isinstance(raw_run_ids, list) or not raw_run_ids or len(raw_run_ids) > 20:
+            return web.json_response(
+                _openai_error("每次请选择 1 至 20 条执行记录", code="invalid_job_run_delete_selection"),
+                status=400,
+            )
+
+        from cron.jobs import _job_output_dir
+
+        job = _cron_get(job_id)
+        output_dir = _job_output_dir(job_id)
+        targets = []
+        seen_run_ids = set()
+        for raw_run_id in raw_run_ids:
+            try:
+                run_id = self._safe_cron_run_id(raw_run_id)
+            except ValueError:
+                return web.json_response(
+                    _openai_error("执行记录标识无效", code="invalid_job_run_id"),
+                    status=400,
+                )
+            if run_id in seen_run_ids:
+                return web.json_response(
+                    _openai_error("执行记录不能重复选择", code="invalid_job_run_delete_selection"),
+                    status=400,
+                )
+            seen_run_ids.add(run_id)
+            output_file = output_dir / f"{run_id}.md"
+            if not output_file.is_file():
+                return web.json_response(
+                    _openai_error("部分执行记录不存在", code="job_run_not_found"),
+                    status=404,
+                )
+            try:
+                record = self._cron_run_record(job, owner, output_file)
+                artifact_ids = self._cron_run_artifact_ids(output_file)
+            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                return web.json_response(
+                    _openai_error("执行记录暂时无法读取", code="job_run_delete_unavailable"),
+                    status=409,
+                )
+            if record.get("status") not in {"completed", "failed", "cancelled"}:
+                return web.json_response(
+                    _openai_error("运行中的执行记录不能删除", code="job_run_not_terminal"),
+                    status=409,
+                )
+            targets.append((run_id, output_file, artifact_ids))
+
+        session_ids = [self._cron_run_conversation_session_id(job_id, run_id) for run_id, _, _ in targets]
+        cleanup_warnings = []
+        from gateway.business_artifacts import delete_artifact
+
+        for _run_id, _output_file, artifact_ids in targets:
+            for artifact_id in artifact_ids:
+                try:
+                    delete_artifact(owner, artifact_id)
+                except Exception:
+                    logger.warning(
+                        "[api_server] failed to delete cron run artifact %s/%s",
+                        job_id,
+                        artifact_id,
+                        exc_info=True,
+                    )
+                    cleanup_warnings.append(f"artifact:{artifact_id}")
+
+        try:
+            with self._cron_run_conversation_lock:
+                tasks = self._read_web_conversation_tasks(owner)
+                retained = [
+                    item for item in tasks
+                    if not (
+                        isinstance(item.get("conversation"), dict)
+                        and item["conversation"].get("sessionId") in session_ids
+                    )
+                ]
+                if len(retained) != len(tasks):
+                    self._write_web_conversation_tasks(owner, retained)
+                db = self._ensure_session_db()
+                if db is not None:
+                    for session_id in session_ids:
+                        db.delete_session(session_id)
+        except Exception:
+            logger.warning(
+                "[api_server] failed to clean cron run conversations %s",
+                job_id,
+                exc_info=True,
+            )
+            cleanup_warnings.append("conversation")
+
+        try:
+            for _run_id, output_file, _artifact_ids in targets:
+                for sidecar in (
+                    output_file.with_suffix(".run.json"),
+                    output_file.with_suffix(".artifacts.json"),
+                ):
+                    try:
+                        sidecar.unlink()
+                    except FileNotFoundError:
+                        pass
+                output_file.unlink()
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            logger.error(
+                "[api_server] failed to delete cron runs %s/%s: %s",
+                job_id,
+                ",".join(seen_run_ids),
+                exc,
+                exc_info=True,
+            )
+            return web.json_response(
+                _openai_error("执行记录删除失败，请重试", code="job_run_delete_failed"),
+                status=500,
+            )
+        return web.json_response({
+            "deleted_run_ids": [run_id for run_id, _, _ in targets],
+            "deleted_session_ids": session_ids,
+            "cleanup_warnings": cleanup_warnings,
+        })
 
     @staticmethod
     def _cron_run_markdown(job: Dict[str, Any], record: Dict[str, Any]) -> str:
@@ -13268,6 +13428,7 @@ LIMIT 10001
             self._app.router.add_post("/api/jobs/{job_id}/run", self._handle_run_job)
             self._app.router.add_get("/api/jobs/{job_id}/output", self._handle_job_output)
             self._app.router.add_post("/api/jobs/{job_id}/output/download", self._handle_job_output_download)
+            self._app.router.add_post("/api/jobs/{job_id}/output/delete", self._handle_job_run_delete)
             self._app.router.add_get(
                 "/api/jobs/{job_id}/output/{run_id}/download",
                 self._handle_job_run_download,

@@ -12,9 +12,10 @@ Covers:
 
 import base64
 import io
+import json
 import logging
 import zipfile
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from aiohttp import web
@@ -66,6 +67,7 @@ def _create_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_get("/api/jobs/{job_id}/conversation", adapter._handle_job_conversation)
     app.router.add_get("/api/jobs/{job_id}/output", adapter._handle_job_output)
     app.router.add_post("/api/jobs/{job_id}/output/download", adapter._handle_job_output_download)
+    app.router.add_post("/api/jobs/{job_id}/output/delete", adapter._handle_job_run_delete)
     app.router.add_get(
         "/api/jobs/{job_id}/output/{run_id}/download",
         adapter._handle_job_run_download,
@@ -1002,6 +1004,146 @@ class TestJobExecutionResults:
                     )
                     assert response.status == 409
                     assert (await response.json())["error"]["code"] == "job_run_not_text_download"
+
+    @pytest.mark.asyncio
+    async def test_delete_failed_run_removes_output_sidecars_and_conversation(self, adapter, tmp_path):
+        from cron.jobs import save_job_output
+
+        output_root = tmp_path / "output"
+        with patch("cron.jobs.OUTPUT_DIR", output_root):
+            output_file = save_job_output(
+                VALID_JOB_ID,
+                "# Cron Job: test-job (FAILED)\n\n## Error\n\nnetwork unavailable\n",
+            )
+            metadata_path = output_file.with_suffix(".run.json")
+            metadata_path.write_text(
+                '{"status":"failed","result":"network unavailable","artifacts":[]}',
+                encoding="utf-8",
+            )
+            legacy_path = output_file.with_suffix(".artifacts.json")
+            legacy_path.write_text("[]", encoding="utf-8")
+            session_id = adapter._cron_run_conversation_session_id(VALID_JOB_ID, output_file.stem)
+            mock_db = MagicMock()
+            adapter._session_db = mock_db
+            adapter._read_web_conversation_tasks = MagicMock(return_value=[
+                {"conversation": {"sessionId": session_id}},
+                {"conversation": {"sessionId": "ordinary-session"}},
+            ])
+            adapter._write_web_conversation_tasks = MagicMock()
+
+            app = _create_app(adapter)
+            async with TestClient(TestServer(app)) as cli:
+                with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                    f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+                ):
+                    response = await cli.post(
+                        f"/api/jobs/{VALID_JOB_ID}/output/delete",
+                        json={"run_ids": [output_file.stem]},
+                    )
+                    assert response.status == 200
+                    payload = await response.json()
+                    assert payload["deleted_run_ids"] == [output_file.stem]
+                    assert payload["deleted_session_ids"] == [session_id]
+
+            assert not output_file.exists()
+            assert not metadata_path.exists()
+            assert not legacy_path.exists()
+            mock_db.delete_session.assert_called_once_with(session_id)
+            adapter._write_web_conversation_tasks.assert_called_once_with(
+                "u1001",
+                [{"conversation": {"sessionId": "ordinary-session"}}],
+            )
+
+    @pytest.mark.asyncio
+    async def test_batch_delete_removes_each_run_artifact(self, adapter, tmp_path):
+        from cron.jobs import save_job_output
+
+        output_root = tmp_path / "output"
+        with patch("cron.jobs.OUTPUT_DIR", output_root):
+            outputs = []
+            artifact_ids = []
+            for index in range(2):
+                output_file = save_job_output(
+                    VALID_JOB_ID,
+                    f"# Cron Job: test-job\n\n## Response\n\nresult {index}\n",
+                )
+                unique_output = output_file.with_name(f"run-{index}.md")
+                output_file.replace(unique_output)
+                output_file = unique_output
+                artifact_id = f"artifact-{index}"
+                output_file.with_suffix(".run.json").write_text(
+                    json.dumps({
+                        "status": "completed",
+                        "result": f"result {index}",
+                        "artifacts": [{"id": artifact_id}],
+                    }),
+                    encoding="utf-8",
+                )
+                outputs.append(output_file)
+                artifact_ids.append(artifact_id)
+
+            adapter._session_db = MagicMock()
+            adapter._read_web_conversation_tasks = MagicMock(return_value=[])
+            delete_artifact = MagicMock(return_value=True)
+            app = _create_app(adapter)
+            async with TestClient(TestServer(app)) as cli:
+                with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                    f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+                ), patch(
+                    "gateway.business_artifacts.delete_artifact", delete_artifact
+                ), patch.object(
+                    adapter, "_owned_cron_run_artifacts", return_value=[]
+                ):
+                    response = await cli.post(
+                        f"/api/jobs/{VALID_JOB_ID}/output/delete",
+                        json={"run_ids": [output.stem for output in outputs]},
+                    )
+                    assert response.status == 200
+                    assert (await response.json())["deleted_run_ids"] == [
+                        output.stem for output in outputs
+                    ]
+
+            assert all(not output.exists() for output in outputs)
+            assert delete_artifact.call_args_list == [
+                call("u1001", artifact_id) for artifact_id in artifact_ids
+            ]
+
+    @pytest.mark.asyncio
+    async def test_batch_delete_validates_all_runs_before_deleting(self, adapter, tmp_path):
+        from cron.jobs import save_job_output
+
+        output_root = tmp_path / "output"
+        with patch("cron.jobs.OUTPUT_DIR", output_root):
+            output_file = save_job_output(
+                VALID_JOB_ID,
+                "# Cron Job: test-job\n\n## Response\n\nkeep me\n",
+            )
+            app = _create_app(adapter)
+            async with TestClient(TestServer(app)) as cli:
+                with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                    f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+                ):
+                    response = await cli.post(
+                        f"/api/jobs/{VALID_JOB_ID}/output/delete",
+                        json={"run_ids": [output_file.stem, "missing-run"]},
+                    )
+                    assert response.status == 404
+                    assert (await response.json())["error"]["code"] == "job_run_not_found"
+            assert output_file.exists()
+
+    @pytest.mark.asyncio
+    async def test_batch_delete_rejects_invalid_or_duplicate_selection(self, adapter):
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", return_value=SAMPLE_JOB
+            ):
+                empty = await cli.post(
+                    f"/api/jobs/{VALID_JOB_ID}/output/delete",
+                    json={"run_ids": []},
+                )
+                assert empty.status == 400
+                assert (await empty.json())["error"]["code"] == "invalid_job_run_delete_selection"
 
     @pytest.mark.asyncio
     async def test_complete_download_wraps_one_text_run_in_zip(self, adapter):
