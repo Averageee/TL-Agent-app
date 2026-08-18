@@ -876,6 +876,7 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         self._run_approval_sessions: Dict[str, str] = {}
         self._session_db: Optional[Any] = None  # Lazy-init SessionDB for session continuity
         self._web_auth_lock = threading.Lock()
+        self._web_conversation_lock = threading.RLock()
         self._web_user_skills_lock = threading.Lock()
         self._web_skill_lock = threading.RLock()
         self._conversation_share_lock = threading.RLock()
@@ -1833,6 +1834,64 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         from hermes_cli.config import get_hermes_home
         return get_hermes_home() / "web_conversations" / f"{user}.json"
 
+    @staticmethod
+    def _web_conversation_revision(data: List[Dict[str, Any]]) -> str:
+        payload = json.dumps(
+            data,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    @staticmethod
+    def _web_conversation_folder_ids(data: List[Any]) -> set[str]:
+        return {
+            str(item.get("id") or "").strip()
+            for item in data
+            if isinstance(item, dict)
+            and item.get("__tlTaskFolder") is True
+            and str(item.get("id") or "").strip()
+        }
+
+    @classmethod
+    def _merge_web_conversation_folders(
+        cls,
+        existing: List[Dict[str, Any]],
+        incoming: List[Any],
+        deleted_folder_ids: set[str],
+    ) -> List[Any]:
+        """Keep folder metadata out of stale or legacy full-list writes.
+
+        Folder deletion is explicit. This lets an old tab that only knows about
+        tasks update the task list without erasing folders created elsewhere.
+        """
+        incoming_folder_ids = cls._web_conversation_folder_ids(incoming)
+        preserved = []
+        for item in existing:
+            if not isinstance(item, dict) or item.get("__tlTaskFolder") is not True:
+                continue
+            folder_id = str(item.get("id") or "").strip()
+            if folder_id and folder_id not in incoming_folder_ids and folder_id not in deleted_folder_ids:
+                preserved.append(item)
+        return [*incoming, *preserved]
+
+    @staticmethod
+    def _read_web_conversation_data(path: Path) -> List[Dict[str, Any]]:
+        if not path.exists():
+            return []
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, list):
+            raise ValueError("conversation store must contain a list")
+        return loaded
+
+    @staticmethod
+    def _write_web_conversation_data(path: Path, data: List[Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+
     async def _handle_get_web_conversations(self, request: "web.Request") -> "web.Response":
         """GET /api/web-conversations — 返回当前工号的对话列表。"""
         auth_err = self._check_auth(request)
@@ -1842,15 +1901,14 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
         if user_err is not None:
             return user_err
         path = self._web_conv_path(user)
-        data = []
         try:
-            if path.exists():
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, list):
-                    data = loaded
+            with self._web_conversation_lock:
+                data = self._read_web_conversation_data(path)
+                revision = self._web_conversation_revision(data)
         except Exception:
             data = []
-        return web.json_response({"object": "list", "data": data})
+            revision = self._web_conversation_revision(data)
+        return web.json_response({"object": "list", "data": data, "revision": revision})
 
     @staticmethod
     def _llm_text_content(content: Any) -> Optional[str]:
@@ -1884,15 +1942,55 @@ class APIServerAdapter(ConversationShareMixin, RunApprovalMixin, BasePlatformAda
             return web.json_response(
                 _openai_error("body must be a list or {data:[...]}", code="invalid_body"), status=400
             )
+        base_revision = str(body.get("base_revision") or "").strip() if isinstance(body, dict) else ""
+        raw_deleted_folder_ids = body.get("deleted_folder_ids", []) if isinstance(body, dict) else []
+        if raw_deleted_folder_ids is None:
+            raw_deleted_folder_ids = []
+        if not isinstance(raw_deleted_folder_ids, list) or any(
+            not isinstance(item, str) or not item.strip() for item in raw_deleted_folder_ids
+        ):
+            return web.json_response(
+                _openai_error("deleted_folder_ids must be an array of non-empty strings", code="invalid_body"),
+                status=400,
+            )
+        deleted_folder_ids = {item.strip() for item in raw_deleted_folder_ids}
         path = self._web_conv_path(user)
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(path)  # 原子替换,避免写一半损坏
+            with self._web_conversation_lock:
+                existing = self._read_web_conversation_data(path)
+                current_revision = self._web_conversation_revision(existing)
+                if existing and not base_revision:
+                    return web.json_response(
+                        {
+                            "error": {
+                                "message": "conversation revision is required; reload before saving",
+                                "type": "invalid_request_error",
+                                "code": "conversation_revision_required",
+                            },
+                            "data": existing,
+                            "revision": current_revision,
+                        },
+                        status=409,
+                    )
+                if base_revision and not hmac.compare_digest(base_revision, current_revision):
+                    return web.json_response(
+                        {
+                            "error": {
+                                "message": "conversation changed in another tab; reload and retry",
+                                "type": "conflict",
+                                "code": "conversation_revision_conflict",
+                            },
+                            "data": existing,
+                            "revision": current_revision,
+                        },
+                        status=409,
+                    )
+                merged = self._merge_web_conversation_folders(existing, data, deleted_folder_ids)
+                self._write_web_conversation_data(path, merged)
+                revision = self._web_conversation_revision(merged)
         except Exception as exc:
             return web.json_response(_openai_error(f"save failed: {exc}"), status=500)
-        return web.json_response({"object": "saved", "count": len(data)})
+        return web.json_response({"object": "saved", "count": len(merged), "revision": revision})
 
     async def _handle_export_web_conversation(self, request: "web.Request") -> "web.Response":
         """GET /api/web-conversations/{session_id}/export — export one owned task as Markdown."""
@@ -9967,19 +10065,15 @@ LIMIT 10001
 
     def _read_web_conversation_tasks(self, user: str) -> List[Dict[str, Any]]:
         path = self._web_conv_path(user)
-        if not path.exists():
-            return []
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(loaded, list):
-            raise ValueError("conversation store must contain a list")
-        return [item for item in loaded if isinstance(item, dict)]
+        with self._web_conversation_lock:
+            return [item for item in self._read_web_conversation_data(path) if isinstance(item, dict)]
 
     def _write_web_conversation_tasks(self, user: str, tasks: List[Dict[str, Any]]) -> None:
         path = self._web_conv_path(user)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(tasks, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
+        with self._web_conversation_lock:
+            existing = self._read_web_conversation_data(path)
+            merged = self._merge_web_conversation_folders(existing, tasks, set())
+            self._write_web_conversation_data(path, merged)
 
     def _cron_conversation_task(self, job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         job_id = str(job.get("id") or "")
