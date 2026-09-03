@@ -1,3 +1,5 @@
+| 2026-08-31 | README 项目边界与二开说明重写 | 已重写后端仓库主页，明确 Hermes 上游底座与 TL-Agent 新增/重构边界，补充模块证据、架构、代码入口、验证与许可证说明；仅同步文档，未重启服务 | [后端 release](2026-08-31-README项目边界与二开说明重写-v1.zh-CN.md) |
+| 2026-08-27 | 项目整体交接 | 已生成 14 页 Word 交接文档，覆盖生产基线、系统架构、代码入口、运行数据与安全边界、部署恢复流程、常见故障、近期变更和已确认待办；本次仅只读检查生产资料，未改代码、配置或运行数据，未部署 | 本地交付物 `交付物/TL-Agent项目交接文档-2026-08-27.docx` |
 | 2026-08-16 | 任务列表保存请求压缩修复 | 已部署；公网链路约 1 MB 请求体限制导致文件夹变更保存 413，前端对超过 512 KiB 的任务列表 JSON 使用 gzip；结构检查与 632 modules 构建通过 | [前端 release](../../../web/docs/releases/2026-08-16-任务列表保存请求压缩修复-v1.zh-CN.md) |
 | 2026-08-14 | task list save 413 fix | compact task-list persistence removes rebuildable conversation history before save; internal nginx limit raised to 20 MB; frontend and config deployed | [backend release](2026-08-14-task-list-save-413-fix-v1.zh-CN.md) / [frontend release](../../../web/docs/releases/2026-08-14-task-list-save-413-fix-v1.zh-CN.md) |
 | 2026-08-14 | 任务移动保持文件夹展开状态 | 移除冗余内存展开状态；任务与文件夹共用深度防抖保存观察器；初始加载期间操作会延迟补写；移动对话只更新 folderId；前端回归检查通过；详见前端 release | ../../../web/docs/releases/2026-08-14-任务移动保持文件夹展开状态-v1.zh-CN.md |
